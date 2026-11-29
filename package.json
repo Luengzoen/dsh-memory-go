@@ -1,0 +1,16 @@
+{
+  "name": "dsh-memory-dev",
+  "private": true,
+  "version": "0.0.12",
+  "license": "MIT",
+  "author": "Luengzoen",
+  "type": "module",
+  "description": "Project-scoped cross-session memory for DeepSeek Harness",
+  "scripts": {
+    "test": "node --test \"test/*.test.js\"",
+    "test:watch": "node --test --watch \"test/*.test.js\""
+  },
+  "engines": {
+    "node": ">=22.5"
+  }
+}

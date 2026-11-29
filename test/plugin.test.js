@@ -1,0 +1,797 @@
+// 插件接线测试：用一个假的 Cordis ctx 把 plugin/lib/index.js 跑一遍。
+// 验证接线，不验证业务逻辑；业务逻辑在别的测试文件里。
+
+import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+
+import { makeSandbox } from './_sandbox.js';
+
+/** @type {ReturnType<typeof makeSandbox>} */
+let box;
+/** @type {any} */
+let mod;
+
+/**
+ * 造一个最小可用的 ctx：effect / on / inject / tools / commands / logger / settings。
+ *
+ * @param {object} [opts]
+ * @returns {any}
+ */
+function fakeCtx(opts = {}) {
+  /** @type {Map<string, Function[]>} */
+  const listeners = new Map();
+  /** @type {Function[]} */
+  const cleanups = [];
+  /** @type {Map<string, any>} */
+  const tools = new Map();
+  /** @type {Map<string, any>} */
+  const commands = new Map();
+  /** @type {Map<string, Function>} */
+  const injections = new Map();
+
+  const ctx = {
+    logger: { debug() {}, info() {}, warn() {}, error() {} },
+    effect(fn, _label) {
+      const out = fn();
+      if (typeof out === 'function') cleanups.push(out);
+      return out;
+    },
+    on(event, handler) {
+      const list = listeners.get(event) ?? [];
+      list.push(handler);
+      listeners.set(event, list);
+      return () => {
+        const cur = listeners.get(event) ?? [];
+        listeners.set(event, cur.filter((f) => f !== handler));
+      };
+    },
+    emit(event, ...args) {
+      const list = listeners.get(event) ?? [];
+      // waterfall 语义：handler 收到 (payload, next)
+      if (event === 'agent/pre-step') {
+        const [payload] = args;
+        let idx = list.length - 1;
+        const next = async () => ({ kind: 'enter', messages: payload.messages ?? [] });
+        const run = async (i, nxt) => {
+          if (i < 0) return nxt();
+          const fn = list[i];
+          let called = false;
+          const inner = async () => {
+            called = true;
+            return run(i - 1, nxt);
+          };
+          return fn(payload, inner);
+        };
+        void idx;
+        void next;
+        return run(list.length - 1, next);
+      }
+      for (const fn of list) fn(...args);
+      return Promise.resolve();
+    },
+    inject(names, cb) {
+      // 真 cordis：ctx.inject(['webServer'], (hostCtx) => ...) —— 服务在就立刻跑
+      const host = { ...this };
+      for (const n of names) {
+        if (n === 'webServer') {
+          host.webServer = this.webServer;
+        }
+      }
+      const dispose = cb?.(host);
+      if (typeof dispose === 'function') cleanups.push(dispose);
+      injections.set(names[0], cb);
+      return () => injections.delete(names[0]);
+    },
+    tools: {
+      register(def) {
+        tools.set(def.name, def);
+        return () => tools.delete(def.name);
+      },
+    },
+    commands: {
+      register(def) {
+        commands.set(def.name, def);
+        return () => commands.delete(def.name);
+      },
+    },
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {
+          const i = routes.indexOf(route);
+          if (i >= 0) routes.splice(i, 1);
+        };
+      },
+    },
+    settings: {
+      describe() {
+        return opts.settingsDescribe ?? [];
+      },
+    },
+    // 测试用侧信道
+    __listeners: listeners,
+    __tools: tools,
+    __commands: commands,
+    __injections: injections,
+    __cleanups: cleanups,
+  };
+  /** @type {any[]} */
+  const routes = [];
+  ctx.__routes = routes;
+  return ctx;
+}
+
+before(async () => {
+  box = makeSandbox('plugin');
+  mod = await import('../plugin/lib/index.js');
+});
+
+after(() => {
+  mod?.getService?.()?.close?.();
+  box?.cleanup();
+});
+
+test('apply：打开三个库、注册五个工具与 /memory 命令、挂上 webServer 路由', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, {
+    enabled: true,
+    dshHome: join(box.dshHome, 'plugin-home'),
+    projectRoot: join(box.projectRoot, 'plugin-proj'),
+  });
+
+  // open() 是异步的，等一轮
+  await new Promise((r) => setTimeout(r, 120));
+
+  const svc = mod.getService();
+  assert.ok(svc, '服务实例存在');
+  assert.equal(svc.ready, true, svc.lastError);
+
+  // 六个工具：五个记忆 + 一个人格写入
+  for (const name of ['memory_write', 'memory_recall', 'memory_snapshot', 'memory_lint', 'memory_forget', 'persona_write']) {
+    assert.ok(ctx.__tools.has(name), `缺工具 ${name}`);
+  }
+  assert.equal(ctx.__tools.size, 6, '不多不少六个');
+
+  // 每个工具都有描述、参数、output.schema、execute
+  for (const [name, def] of ctx.__tools) {
+    assert.equal(def.name, name);
+    assert.ok(def.description.length > 100, `${name} 的描述要写清何时用`);
+    assert.equal(typeof def.parameters, 'object');
+    assert.equal(typeof def.output.schema, 'object');
+    assert.equal(typeof def.output.render, 'function');
+    assert.equal(typeof def.execute, 'function');
+  }
+
+  // 命令
+  assert.ok(ctx.__commands.has('memory'));
+  const cmd = ctx.__commands.get('memory');
+  assert.equal(typeof cmd.handler, 'function');
+
+  // webServer 路由
+  assert.equal(ctx.__routes.length, 1);
+  assert.equal(ctx.__routes[0].kind, 'exact');
+  assert.equal(ctx.__routes[0].path, '/dsh-memory-go/rpc');
+
+  // 清理全部跑通，库被关掉
+  for (const fn of ctx.__cleanups) fn();
+  assert.equal(svc.ready, false, 'cleanup 必须 db.close()');
+});
+
+test('工具描述覆盖三层写法与 scope 判定', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'desc-home'), projectRoot: join(box.projectRoot, 'desc-proj') });
+  await new Promise((r) => setTimeout(r, 120));
+
+  const write = ctx.__tools.get('memory_write').description;
+  // 五类触发场景；state/decision 都按 layer 写出
+  for (const kw of ['踩到一个坑', '决定', '项目状态', '技巧', '偏好']) {
+    assert.ok(write.includes(kw), `memory_write 描述里缺场景「${kw}」`);
+  }
+  for (const kw of ['local', 'global', 'project', 'E_SCOPE_KIND', 'supersedes', 'E_NEAR_DUP']) {
+    assert.ok(write.includes(kw), `scope 判定里缺「${kw}」`);
+  }
+  // 三层校验的拒绝码必须点名
+  for (const kw of ['E_LAYER_SHAPE', 'E_PARENT_MISSING', 'E_L1_TAKEN', 'E_L1_LIMIT', 'E_LAYER_CYCLE']) {
+    assert.ok(write.includes(kw), `描述里缺拒绝码 ${kw}`);
+  }
+  // subject 是自由标签，描述里必须说清
+  assert.match(write, /自由标签|不再唯一/, '描述要说清 subject 已降为自由标签');
+
+  const recall = ctx.__tools.get('memory_recall').description;
+  for (const kw of ['开场', 'more', 'scope', 'layer', 'parent', 'tree']) {
+    assert.ok(recall.includes(kw), `memory_recall 描述里缺「${kw}」`);
+  }
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('pre-step：首轮注入一次，第二步不再注入', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'inject-home'), projectRoot: join(box.projectRoot, 'inject-proj') });
+  await new Promise((r) => setTimeout(r, 150));
+
+  // 先建一棵最小的树，确保注入有内容
+  const svc = mod.getService();
+  const l1 = svc.write({ layer: 'L1', claim: '接线', scope: 'project' });
+  assert.equal(l1.ok, true, JSON.stringify(l1));
+  const l2 = svc.write({ layer: 'L2', parent: l1.id, kind: 'state', claim: '接线这一支先跑通再做 UI', scope: 'project' });
+  assert.equal(l2.ok, true, JSON.stringify(l2));
+  const w = svc.write({
+    layer: 'L3',
+    parent: l2.id,
+    kind: 'pitfall',
+    claim: '插件接线先跑通再做 UI',
+    evidence: 'notes/design.md#L1258',
+    scope: 'project',
+  });
+  assert.equal(w.ok, true, JSON.stringify(w));
+
+  const agent = { session: { id: 'sess-A' } };
+  const userMsg = { role: 'user', content: [{ type: 'text', text: '开始干活' }], source: { kind: 'user' } };
+
+  const first = await ctx.emit('agent/pre-step', { agent, messages: [userMsg], step: 1, turn: 1, signal: { aborted: false } });
+  const injected = first.messages.filter((m) => m.source?.kind === 'dsh-memory-go');
+  assert.equal(injected.length, 1, '首轮必须注入一次');
+  assert.match(injected[0].content[0].text, /插件接线先跑通/);
+  assert.match(injected[0].content[0].text, /## 项目脉络/, '注入必须是两级结构');
+
+  // 注入的消息必须是 DSH 认得的 user/message：少了 role 或 id，
+  // 运行期不报错，但事件落进 JSONL 后会让整个会话在下次加载时整段读不出来
+  // （dsh-session: "session event at seq N lacks an identified message"）。
+  assert.equal(injected[0].role, 'user', '注入消息必须带 role: user');
+  assert.equal(typeof injected[0].id, 'string', '注入消息必须带稳定 id');
+  assert.notEqual(injected[0].id, '', '注入消息的 id 不能为空串');
+  assert.equal(injected[0].source.form, 'memory-context');
+  // 注入排在用户直说之后
+  const userIdx = first.messages.findIndex((m) => m.source?.kind === 'user');
+  const injIdx = first.messages.findIndex((m) => m.source?.kind === 'dsh-memory-go');
+  assert.ok(injIdx > userIdx, '注入必须排在用户直说之后');
+
+  const second = await ctx.emit('agent/pre-step', { agent, messages: [userMsg], step: 2, turn: 1, signal: { aborted: false } });
+  assert.equal(
+    second.messages.filter((m) => m.source?.kind === 'dsh-memory-go').length,
+    0,
+    '第二步不注入（批次是原始消息，本就不该带上一份）',
+  );
+
+  const third = await ctx.emit('agent/pre-step', { agent, messages: [userMsg], step: 3, turn: 1, signal: { aborted: false } });
+  assert.equal(third.messages.filter((m) => m.source?.kind === 'dsh-memory-go').length, 0);
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('compaction/end → 下一步重发一次', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'compact-home'), projectRoot: join(box.projectRoot, 'compact-proj') });
+  await new Promise((r) => setTimeout(r, 150));
+
+  const agent = { session: { id: 'sess-B' } };
+  const batch = [{ role: 'user', content: [{ type: 'text', text: '干活' }], source: { kind: 'user' } }];
+
+  await ctx.emit('agent/pre-step', { agent, messages: batch, step: 1, turn: 1, signal: { aborted: false } });
+  const quiet = await ctx.emit('agent/pre-step', { agent, messages: batch, step: 2, turn: 1, signal: { aborted: false } });
+  assert.equal(quiet.messages.filter((m) => m.source?.kind === 'dsh-memory-go').length, 0);
+
+  ctx.emit('session/event', { id: 'sess-B' }, { type: 'compaction/end' });
+  const re = await ctx.emit('agent/pre-step', { agent, messages: batch, step: 3, turn: 1, signal: { aborted: false } });
+  assert.equal(re.messages.filter((m) => m.source?.kind === 'dsh-memory-go').length, 1, '压缩后必须重发');
+
+  const again = await ctx.emit('agent/pre-step', { agent, messages: batch, step: 4, turn: 1, signal: { aborted: false } });
+  assert.equal(again.messages.filter((m) => m.source?.kind === 'dsh-memory-go').length, 0, '只发一次');
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('开关关闭后 pre-step 不注入，但工具仍可调', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'off-home'), projectRoot: join(box.projectRoot, 'off-proj') });
+  await new Promise((r) => setTimeout(r, 150));
+
+  const svc = mod.getService();
+  svc.setEnabled(false);
+
+  const agent = { session: { id: 'sess-C' } };
+  const out = await ctx.emit('agent/pre-step', {
+    agent,
+    messages: [{ role: 'user', content: [], source: { kind: 'user' } }],
+    step: 1,
+    turn: 1,
+    signal: { aborted: false },
+  });
+  assert.equal(out.messages.filter((m) => m.source?.kind === 'dsh-memory-go').length, 0);
+
+  // 工具仍可用（execute 返回的是 JSON 字符串，见工具契约）
+  const raw = await ctx.__tools.get('memory_write').execute({
+    layer: 'L3',
+    kind: 'tech',
+    claim: '关掉自动注入时工具仍然可以写',
+    evidence: 'docs/x.md',
+    scope: 'project',
+  });
+  const res = JSON.parse(raw);
+  assert.equal(res.ok, true, raw);
+
+  // 重新打开 → 下一步立即重发
+  svc.setEnabled(true);
+  const back = await ctx.emit('agent/pre-step', { agent, messages: [], step: 9, turn: 7, signal: { aborted: false } });
+  assert.equal(back.messages.filter((m) => m.source?.kind === 'dsh-memory-go').length, 1);
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('settings/document-updated 把 enabled 镜像进内存', async () => {
+  const ctx = fakeCtx({ settingsDescribe: [{ ns: 'dsh-memory-go', value: { enabled: false } }] });
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'set-home'), projectRoot: join(box.projectRoot, 'set-proj') });
+  await new Promise((r) => setTimeout(r, 150));
+
+  const svc = mod.getService();
+  assert.equal(svc.enabled, true, 'config 初值是开');
+
+  ctx.emit('settings/document-updated', 'other-ns', 1);
+  assert.equal(svc.enabled, true, '别的命名空间不影响');
+
+  ctx.emit('settings/document-updated', 'dsh-memory-go', 2);
+  assert.equal(svc.enabled, false, '镜像必须生效');
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('项目库落点跟着会话 cwd 走，绝不落在插件进程的 profile 目录', async () => {
+  const ctx = fakeCtx();
+  // 模拟真实 DSH：插件进程 cwd 是 profile 目录，会话 cwd 才是用户项目
+  const profileDir = join(box.dshHome, 'fake-profile');
+  const projectCwd = join(box.projectRoot, 'real-project');
+  mkdirSync(join(projectCwd, '.git'), { recursive: true });
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'bind-home'), projectRoot: '' });
+  await new Promise((r) => setTimeout(r, 150));
+
+  const svc = mod.getService();
+  assert.equal(svc.projectRootFixed, false, '没显式配 projectRoot 时应当可重定向');
+
+  // 给 fake ctx 补一个 workingDirectory 服务
+  ctx.get = (name) => (name === 'workingDirectory' ? { ensure: async () => projectCwd } : undefined);
+
+  const agent = { session: { id: 'sess-bind' } };
+  await ctx.emit('agent/pre-step', {
+    agent,
+    messages: [{ role: 'user', content: [], source: { kind: 'user' } }],
+    step: 1,
+    turn: 1,
+    signal: { aborted: false },
+  });
+
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(svc.projectRoot, projectCwd, 'projectRoot 必须切成会话 cwd');
+  assert.ok(svc.paths.project.startsWith(projectCwd), `project.db 落在 ${svc.paths.project}`);
+  assert.ok(!svc.paths.project.startsWith(profileDir), '不能落在 profile 目录');
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('显式配了 projectRoot 就不被会话 cwd 覆盖', async () => {
+  const ctx = fakeCtx();
+  const fixed = join(box.projectRoot, 'fixed-root');
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'fixed-home'), projectRoot: fixed });
+  await new Promise((r) => setTimeout(r, 150));
+
+  const svc = mod.getService();
+  assert.equal(svc.projectRootFixed, true);
+  ctx.get = (name) => (name === 'workingDirectory' ? { ensure: async () => join(box.projectRoot, 'elsewhere') } : undefined);
+
+  const before = svc.projectRoot;
+  await ctx.emit('agent/pre-step', {
+    agent: { session: { id: 's' } },
+    messages: [],
+    step: 1,
+    turn: 1,
+    signal: { aborted: false },
+  });
+  assert.equal(svc.projectRoot, before, '显式配置必须赢');
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('工具契约：parameters 是标准 JSON Schema，output.schema 在受控子集内（DSH 真实校验）', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'contract-home'), projectRoot: join(box.projectRoot, 'contract-proj') });
+  await new Promise((r) => setTimeout(r, 150));
+
+  // DSH 的受控 JSON Schema 子集（dsh-tools/src/json-schema.ts）
+  const CONSTRAINT = new Set(['type', 'oneOf', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'const']);
+  const ANNOTATION = new Set(['description', 'title', 'default', 'examples']);
+
+  /**
+   * 递归校验一个 schema 只用了受控关键字，且属性内不带 required 布尔。
+   * @param {any} node
+   * @param {string} path
+   * @param {string[]} problems
+   */
+  function auditSchema(node, path, problems) {
+    if (node === null || typeof node !== 'object' || Array.isArray(node)) {
+      problems.push(`${path} 不是 schema 对象`);
+      return;
+    }
+    for (const key of Object.keys(node)) {
+      if (CONSTRAINT.has(key) || ANNOTATION.has(key)) continue;
+      problems.push(`${path}.${key} 不在受控子集里`);
+    }
+    if (Object.hasOwn(node, 'type') && Object.hasOwn(node, 'oneOf')) {
+      problems.push(`${path} 不能同时声明 type 与 oneOf`);
+    }
+    if (node.properties && typeof node.properties === 'object') {
+      for (const [k, v] of Object.entries(node.properties)) {
+        // 属性内 required: true 是 defineTool DSL 的写法，手写 schema 里是非法关键字
+        if (v && typeof v === 'object' && Object.hasOwn(v, 'required')) {
+          problems.push(`${path}.properties.${k} 用了属性内 required（应改成根级 required 数组）`);
+        }
+        auditSchema(v, `${path}.properties.${k}`, problems);
+      }
+    }
+    if (node.items) auditSchema(node.items, `${path}.items`, problems);
+    if (Array.isArray(node.oneOf)) {
+      node.oneOf.forEach((v, i) => auditSchema(v, `${path}.oneOf[${i}]`, problems));
+    }
+  }
+
+  for (const [name, def] of ctx.__tools) {
+    // ① parameters 用的是标准 JSON Schema
+    const problems = [];
+    auditSchema(def.parameters, `${name}.parameters`, problems);
+    assert.deepEqual(problems, [], `${name} 的参数不是合法 JSON Schema：\n${problems.join('\n')}`);
+
+    // 根级 required 必须是数组
+    if (Object.hasOwn(def.parameters, 'required')) {
+      assert.ok(Array.isArray(def.parameters.required), `${name} 的 required 必须是数组`);
+    }
+
+    // ② output.schema 也必须只用受控关键字
+    const outProblems = [];
+    auditSchema(def.output.schema, `${name}.output.schema`, outProblems);
+    assert.deepEqual(outProblems, [], `${name} 的 output.schema 越界：\n${outProblems.join('\n')}`);
+
+    // ③ output.render 必填且是函数
+    assert.equal(typeof def.output.render, 'function', `${name} 缺 output.render`);
+  }
+
+  // ④ execute 的返回值必须能无损 JSON 化（且与 output.schema 的类型一致）
+  for (const [name, def] of ctx.__tools) {
+    const args =
+      name === 'memory_write'
+        ? { layer: 'L3', kind: 'tech', claim: `契约测试条目 ${name}`, evidence: 'docs/x.md', force: true }
+        : name === 'memory_snapshot'
+          ? { label: '契约测试' }
+          : name === 'memory_forget'
+            ? { id: 'm-deadbeef', reason: '测试' }
+            : {};
+    const raw = await def.execute(args);
+    assert.equal(typeof raw, 'string', `${name} 的 execute 应返回字符串（output.schema: string）`);
+    const parsed = JSON.parse(raw);
+    assert.equal(typeof parsed, 'object');
+    assert.equal(parsed === null, false);
+  }
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('RPC：status / setEnabled / persona.write / facts.list 全通', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'rpc-home'), projectRoot: join(box.projectRoot, 'rpc-proj') });
+  await new Promise((r) => setTimeout(r, 150));
+
+  const route = ctx.__routes[0];
+  assert.ok(route);
+
+  /**
+   * 调一次 RPC。
+   * @param {string} method
+   * @param {object} [params]
+   * @param {Record<string,string>} [headers]
+   */
+  async function call(method, params, headers = {}) {
+    const body = JSON.stringify({ method, params: params ?? {} });
+    const req = {
+      method: 'POST',
+      url: '/dsh-memory-go/rpc',
+      headers: { host: '127.0.0.1:1', ...headers },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(body);
+      },
+    };
+    const res = {
+      status: 0,
+      headers: {},
+      body: '',
+      writeHead(status, h) {
+        this.status = status;
+        this.headers = h ?? {};
+      },
+      end(text) {
+        this.body = text ?? '';
+      },
+    };
+    await route.handler(req, res);
+    return { status: res.status, body: JSON.parse(res.body || '{}') };
+  }
+
+  const s = await call('status');
+  assert.equal(s.status, 200);
+  assert.equal(s.body.ok, true);
+  assert.equal(typeof s.body.counts.project, 'number');
+  assert.equal(s.body.cap, 1200);
+
+  const off = await call('setEnabled', { enabled: false });
+  assert.equal(off.body.enabled, false);
+
+  const on = await call('setEnabled', { enabled: true });
+  assert.equal(on.body.enabled, true);
+
+  const wrote = await call('persona.write', { key: 'SOUL', text: '先做完，再解释。' });
+  assert.equal(wrote.body.ok, true);
+  const read = await call('persona.read');
+  assert.equal(read.body.persona.SOUL, '先做完，再解释。');
+
+  const cleared = await call('persona.write', { key: 'SOUL', text: '' });
+  assert.equal(cleared.body.cleared, true);
+
+  await call('memory.write.noop').catch(() => {});
+  const svc = mod.getService();
+  svc.write({ layer: 'L3', kind: 'tech', claim: 'RPC 能列出条目', evidence: 'docs/x.md', scope: 'project' });
+  const listed = await call('facts.list', { limit: 10 });
+  assert.equal(listed.body.ok, true);
+  assert.ok(listed.body.facts.length >= 1);
+
+  // 未知方法 → 404
+  const unknown = await call('nope');
+  assert.equal(unknown.status, 404);
+
+  // 跨域被拒（Origin 与 host 不一致）
+  const cross = await call('status', {}, { origin: 'https://evil.example' });
+  assert.equal(cross.status, 403);
+
+  // 非 POST
+  const get = {
+    method: 'GET',
+    headers: { host: 'h' },
+    async *[Symbol.asyncIterator]() {},
+  };
+  const res2 = { writeHead(s2, h) { this.status = s2; }, end(t) { this.body = t; } };
+  await route.handler(get, res2);
+  assert.equal(res2.status, 405);
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('/memory 六个子命令都有回应（命令与工具一一对应）', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'cmd-home'), projectRoot: join(box.projectRoot, 'cmd-proj') });
+  await new Promise((r) => setTimeout(r, 150));
+
+  const cmd = ctx.__commands.get('memory');
+  const svc = mod.getService();
+  svc.write({ layer: 'L1', claim: '命令测试', scope: 'project' });
+  svc.write({ layer: 'L3', kind: 'state', claim: '命令要能列出状态', evidence: 'docs/x.md', scope: 'project' });
+
+  const cases = [
+    ['', 'success'],
+    ['status', 'success'],
+    ['recall 命令', 'success'],
+    ['snapshot', 'success'],
+    ['lint', 'success'],
+    ['imprint 主题', 'success'],
+    ['export', 'success'],
+    ['doctor', 'success'],
+    ['nonsense', 'error'],
+  ];
+  for (const [raw, kind] of cases) {
+    const out = await cmd.handler({ rawInput: raw, agent: {}, signal: { aborted: false } });
+    assert.equal(out.kind, kind, `/${raw} → ${out.text}`);
+    assert.equal(typeof out.text, 'string');
+    assert.ok(out.text.length > 0);
+  }
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('★ 项目在启动时就绑定，不等第一条 pre-step', async () => {
+  const ctx = fakeCtx();
+  const wsList = [
+    { id: 'w1', path: join(box.projectRoot, 'ws-first'), title: 'ws-first' },
+    { id: 'w2', path: join(box.projectRoot, 'ws-second'), title: 'ws-second' },
+  ];
+  ctx.workspaceRegistry = { list: () => wsList };
+
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'startup-home'), projectRoot: '' });
+  await new Promise((r) => setTimeout(r, 250));
+
+  const svc = mod.getService();
+  assert.ok(svc, '服务实例存在');
+  assert.equal(svc.projectRoot, wsList[0].path, `启动后项目应是工作区第一个，实际 ${svc.projectRoot}`);
+  assert.equal(svc.projectBound?.reason, 'initial-default');
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('★ 选中的已不在工作区 → 回退第一个；工作区空 → 空选', async () => {
+  const ctx = fakeCtx();
+  ctx.workspaceRegistry = {
+    list: () => [
+      { id: 'w1', path: join(box.projectRoot, 'a'), title: 'a' },
+      { id: 'w2', path: join(box.projectRoot, 'b'), title: 'b' },
+    ],
+  };
+  // 选择持久化在 $DSH_HOME/memory/selection.json（不走 settings）
+  const home = join(box.dshHome, 'fallback-home');
+  const { writeSelection } = await import('../src/paths/selection.js');
+  await writeSelection(home, { id: 'gone', path: '' });
+
+  mod.apply(ctx, { dshHome: home, projectRoot: '' });
+  await new Promise((r) => setTimeout(r, 400));
+  const svc = mod.getService();
+  assert.equal(svc.projectBound?.reason, 'selected-missing');
+  assert.equal(svc.projectRoot, join(box.projectRoot, 'a'), '回退到第一个');
+  for (const fn of ctx.__cleanups) fn();
+
+  const ctx2 = fakeCtx();
+  ctx2.workspaceRegistry = { list: () => [] };
+  // 工作区确实为空时，重试会跑满次数；测试里把等待缩到最短
+  mod.__setRetryOptionsForTest({ attempts: 2, delayMs: 10 });
+  mod.apply(ctx2, { dshHome: join(box.dshHome, 'empty-ws-home'), projectRoot: '' });
+  await new Promise((r) => setTimeout(r, 250));
+  const svc2 = mod.getService();
+  assert.equal(svc2.projectBound?.reason, 'empty-workspace');
+  mod.__setRetryOptionsForTest(null);
+  for (const fn of ctx2.__cleanups) fn();
+});
+
+test('RPC：project.list / project.select', async () => {
+  const ctx = fakeCtx();
+  const ws = [
+    { id: 'w1', path: join(box.projectRoot, 'p1'), title: 'p1' },
+    { id: 'w2', path: join(box.projectRoot, 'p2'), title: 'p2' },
+  ];
+  ctx.workspaceRegistry = { list: () => ws };
+  ctx.settings = { describe: () => [], update: async () => {} };
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'rpcproj-home'), projectRoot: '' });
+  await new Promise((r) => setTimeout(r, 250));
+
+  const route = ctx.__routes[0];
+  const call = async (method, params) => {
+    const body = JSON.stringify({ method, params: params ?? {} });
+    const req = {
+      method: 'POST',
+      headers: { host: '127.0.0.1:1' },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(body);
+      },
+    };
+    const res = { writeHead(s) { this.status = s; }, end(t) { this.body = t; } };
+    await route.handler(req, res);
+    return JSON.parse(res.body || '{}');
+  };
+
+  const list = await call('project.list');
+  assert.equal(list.ok, true);
+  assert.equal(list.workspaces.length, 2);
+  assert.equal(list.current, ws[0].path, '默认第一个');
+  // 首次解析把结论回写进 selectedProject 是刻意行为（否则每次都要重新推），
+  // 所以第二次起 reason 会是 'selected'。这里只断言"选中的是第一个"。
+  assert.ok(['initial-default', 'selected'].includes(list.reason), `reason=${list.reason}`);
+
+  const sel = await call('project.select', { path: ws[1].path });
+  assert.equal(sel.ok, true, JSON.stringify(sel));
+  assert.equal(sel.current, ws[1].path);
+
+  const list2 = await call('project.list');
+  assert.equal(list2.current, ws[1].path, '切换后应记住');
+
+  const bad = await call('project.select', { path: 'D:/nope' });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.code, 'E_PROJECT_UNKNOWN');
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('★ RPC：tree.list / tree.branch / tree.create / tree.updateSummary', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'tree-home'), projectRoot: join(box.projectRoot, 'tree-proj') });
+  await new Promise((r) => setTimeout(r, 250));
+
+  const route = ctx.__routes[0];
+  const call = async (method, params) => {
+    const body = JSON.stringify({ method, params: params ?? {} });
+    const req = {
+      method: 'POST',
+      headers: { host: '127.0.0.1:1' },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(body);
+      },
+    };
+    const res = { writeHead(s) { this.status = s; }, end(t) { this.body = t; } };
+    await route.handler(req, res);
+    return JSON.parse(res.body || '{}');
+  };
+
+  // tree.create：建 L1
+  const l1 = await call('tree.create', { layer: 'L1', claim: '记忆协议' });
+  assert.equal(l1.ok, true, JSON.stringify(l1));
+
+  // 同名再来一次 → E_L1_TAKEN，且回带旧 id
+  const again = await call('tree.create', { layer: 'L1', claim: '记忆协议' });
+  assert.equal(again.ok, false);
+  assert.equal(again.code, 'E_L1_TAKEN');
+  assert.equal(again.existing.id, l1.id);
+
+  // tree.create：建 L2、L3
+  const l2 = await call('tree.create', {
+    layer: 'L2',
+    parent: l1.id,
+    kind: 'state',
+    claim: '这一支现在在跑三层改造',
+  });
+  assert.equal(l2.ok, true, JSON.stringify(l2));
+
+  const l3 = await call('tree.create', {
+    layer: 'L3',
+    parent: l2.id,
+    kind: 'pitfall',
+    claim: 'RPC 走同一条写入路径',
+    evidence: 'notes/plan.md#L420',
+  });
+  assert.equal(l3.ok, true, JSON.stringify(l3));
+
+  // tree.list：整棵树，不含 L3
+  const tree = await call('tree.list');
+  assert.equal(tree.ok, true);
+  assert.equal(tree.branches.length, 1);
+  assert.equal(tree.branches[0].children.length, 1);
+  assert.equal(tree.branches[0].children[0].l3_count, 1);
+  // 写了 L3 → 摘要待更新
+  assert.equal(tree.branches[0].children[0].stale, true);
+  assert.equal(tree.layers.l1, 1);
+  assert.equal(tree.layers.l2, 1);
+  assert.equal(tree.layers.l3, 1);
+  assert.equal(tree.layers.stale, 1);
+
+  // tree.branch：某支下的全部 L3
+  const branch = await call('tree.branch', { id: l2.id });
+  assert.equal(branch.ok, true);
+  assert.equal(branch.facts.length, 1);
+  assert.equal(branch.facts[0].claim, 'RPC 走同一条写入路径');
+  assert.equal(branch.empty, false);
+
+  const missing = await call('tree.branch', { id: 'm-nothing' });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'E_NOT_FOUND');
+
+  // tree.updateSummary：改摘要 = supersedes 重写
+  const upd = await call('tree.updateSummary', {
+    id: l2.id,
+    claim: '这一支的三层改造已经跑通',
+  });
+  assert.equal(upd.ok, true, JSON.stringify(upd));
+  assert.notEqual(upd.id, l2.id, '改摘要必须产生新条');
+  assert.deepEqual(upd.superseded, [l2.id]);
+
+  const tree2 = await call('tree.list');
+  assert.equal(tree2.branches[0].children[0].id, upd.id);
+  assert.equal(tree2.branches[0].children[0].stale, false, '新摘要不该 stale');
+  assert.equal(tree2.branches[0].children[0].claim, '这一支的三层改造已经跑通');
+
+  // 子事实已改挂
+  const branch2 = await call('tree.branch', { id: upd.id });
+  assert.equal(branch2.facts.length, 1);
+
+  // 非 L2 不许改摘要
+  const notL2 = await call('tree.updateSummary', { id: l3.id, claim: '不许' });
+  assert.equal(notL2.ok, false);
+  assert.equal(notL2.code, 'E_LAYER_SHAPE');
+
+  // 不存在的 id
+  const ghost = await call('tree.updateSummary', { id: 'm-nothing', claim: '不许' });
+  assert.equal(ghost.ok, false);
+  assert.equal(ghost.code, 'E_NOT_FOUND');
+
+  for (const fn of ctx.__cleanups) fn();
+});
