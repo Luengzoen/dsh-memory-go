@@ -8,9 +8,6 @@ import {
   CAP,
   LAYERS,
   LIMIT_MAX,
-  NUDGE_COOLDOWN_MS,
-  NUDGE_MAX_PER_SESSION,
-  NUDGE_MIN_ACTIVITY,
   PERSONA_SEG,
   RECENT_N,
   SUPERSEDED_WINDOW_DAYS,
@@ -326,6 +323,7 @@ export class MemoryService {
       this.bumpSessionForWrite();
       this.notify(/** @type {any} */ (scope), 'fact', 'insert');
       if (sessionId !== '') {
+        // 本会话最近一次写入的时刻，供诊断读取
         this.sessionState(sessionId).lastWriteAt = Date.now();
       }
     }
@@ -917,9 +915,9 @@ export class MemoryService {
         personaSegDigest: '',
         /** 本会话最近一次写入的时刻（ms）；0 表示还没写过 */
         lastWriteAt: 0,
-        /** 本会话已提醒过「闭环整理」的次数，用于守卫 */
+        /** 本会话已给出过的窗口次数 */
         nudgeCount: 0,
-        /** 上次提醒发生在哪个 turn，同 turn 不重复提醒 */
+        /** 上次窗口发生在哪个 turn；同 turn 不重复给 */
         nudgedTurn: 0,
         /** 已推送过关联事实的文件路径，避免同一文件重复推 */
         pushedFiles: new Set(),
@@ -1138,28 +1136,25 @@ export class MemoryService {
   }
 
   /**
-   * 闭环窗口：这个 turn 该不该提醒整理记忆。
+   * 闭环窗口：这个 turn 要不要派发一次「整理 + 记」的判断窗口。
+   *
+   * 每轮结束都派发；同一 turn 只派发一次（turn-stopping 可能被重试触发两次）。
    *
    * @param {string} sessionId
    * @param {number} turn
-   * @param {number} activity 本 turn 的实质工具调用数
+   * @param {number} [activity] 本 turn 的实质工具调用数，仅用于窗口文案
    * @returns {{nudge: boolean, reason: string}}
    */
-  shouldNudge(sessionId, turn, activity) {
+  shouldNudge(sessionId, turn, activity = 0) {
     if (!this.enabled || !this.ready) return { nudge: false, reason: 'disabled' };
     const st = this.sessionState(sessionId);
-
     if (st.nudgedTurn === turn) return { nudge: false, reason: 'already-nudged-this-turn' };
-    if (st.nudgeCount >= NUDGE_MAX_PER_SESSION) return { nudge: false, reason: 'session-cap' };
-    if (activity < NUDGE_MIN_ACTIVITY) return { nudge: false, reason: 'low-activity' };
-    if (st.lastWriteAt > 0 && Date.now() - st.lastWriteAt < NUDGE_COOLDOWN_MS) {
-      return { nudge: false, reason: 'recently-written' };
-    }
+    void activity;
     return { nudge: true, reason: 'due' };
   }
 
   /**
-   * 记一次提醒已发出。
+   * 记一次窗口已给出。
    *
    * @param {string} sessionId
    * @param {number} turn

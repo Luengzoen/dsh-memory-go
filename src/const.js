@@ -135,15 +135,6 @@ export const SUPERSEDED_WINDOW_DAYS = 7;
 /** 人格吸纳建议条的触发门槛：global 的 confirmed pref 条数。 */
 export const PERSONA_SUGGEST_MIN = 5;
 
-/** 闭环整理窗口：一个会话最多提醒几次。 */
-export const NUDGE_MAX_PER_SESSION = 3;
-
-/** 闭环整理窗口：本 turn 至少发生多少次实质工具调用才提醒。 */
-export const NUDGE_MIN_ACTIVITY = 4;
-
-/** 闭环整理窗口：距上次写入多久之内不提醒（毫秒）。 */
-export const NUDGE_COOLDOWN_MS = 10 * 60 * 1000;
-
 /** 文件触碰推送：一次最多推几条关联事实。 */
 export const FILE_PUSH_MAX = 6;
 

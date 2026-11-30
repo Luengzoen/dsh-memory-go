@@ -71,6 +71,11 @@ function fakeCtx(opts = {}) {
       for (const fn of list) fn(...args);
       return Promise.resolve();
     },
+    /** 单独触发一个非 waterfall 事件并收集返回值（turn-stopping 是普通 emit）。 */
+    async emitAsync(event, ...args) {
+      const list = listeners.get(event) ?? [];
+      for (const fn of list) await fn(...args);
+    },
     inject(names, cb) {
       // 真 cordis：ctx.inject(['webServer'], (hostCtx) => ...) —— 服务在就立刻跑
       const host = { ...this };
@@ -357,10 +362,7 @@ test('项目库落点跟着会话 cwd 走，绝不落在插件进程的 profile 
   mod.apply(ctx, { dshHome: join(box.dshHome, 'bind-home'), projectRoot: '' });
   await new Promise((r) => setTimeout(r, 150));
 
-  const svc = mod.getService();
-  assert.equal(svc.projectRootFixed, false, '没显式配 projectRoot 时应当可重定向');
-
-  // 给 fake ctx 补一个 workingDirectory 服务
+  // 无会话上下文时只有默认项目；会话的项目在第一次 pre-step 时按 cwd 定下来
   ctx.get = (name) => (name === 'workingDirectory' ? { ensure: async () => projectCwd } : undefined);
 
   const agent = { session: { id: 'sess-bind' } };
@@ -373,9 +375,13 @@ test('项目库落点跟着会话 cwd 走，绝不落在插件进程的 profile 
   });
 
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(svc.projectRoot, projectCwd, 'projectRoot 必须切成会话 cwd');
-  assert.ok(svc.paths.project.startsWith(projectCwd), `project.db 落在 ${svc.paths.project}`);
-  assert.ok(!svc.paths.project.startsWith(profileDir), '不能落在 profile 目录');
+  const state = mod.getProjectState();
+  assert.equal(state.sessions['sess-bind'], projectCwd, '会话必须绑到自己的 cwd 推出来的项目根');
+  const svc = mod.__serviceForSession('sess-bind');
+  const paths = svc?.paths ?? null;
+  assert.ok(paths, '会话所属项目的库应当已打开');
+  assert.ok(paths.project.startsWith(projectCwd), `project.db 落在 ${paths.project}`);
+  assert.ok(!paths.project.startsWith(profileDir), '不能落在 profile 目录');
 
   for (const fn of ctx.__cleanups) fn();
 });
@@ -604,7 +610,7 @@ test('/memory 六个子命令都有回应（命令与工具一一对应）', asy
   for (const fn of ctx.__cleanups) fn();
 });
 
-test('★ 项目在启动时就绑定，不等第一条 pre-step', async () => {
+test('★ 默认项目在启动时就定下来，不等第一条 pre-step', async () => {
   const ctx = fakeCtx();
   const wsList = [
     { id: 'w1', path: join(box.projectRoot, 'ws-first'), title: 'ws-first' },
@@ -615,10 +621,12 @@ test('★ 项目在启动时就绑定，不等第一条 pre-step', async () => {
   mod.apply(ctx, { dshHome: join(box.dshHome, 'startup-home'), projectRoot: '' });
   await new Promise((r) => setTimeout(r, 250));
 
+  const state = mod.getProjectState();
+  assert.equal(state.defaultRoot, wsList[0].path, `默认项目应是工作区第一个，实际 ${state.defaultRoot}`);
+  assert.equal(state.reason, 'initial-default');
   const svc = mod.getService();
-  assert.ok(svc, '服务实例存在');
-  assert.equal(svc.projectRoot, wsList[0].path, `启动后项目应是工作区第一个，实际 ${svc.projectRoot}`);
-  assert.equal(svc.projectBound?.reason, 'initial-default');
+  assert.ok(svc, '默认项目的库应当已打开');
+  assert.equal(svc.projectRoot, wsList[0].path);
 
   for (const fn of ctx.__cleanups) fn();
 });
@@ -638,9 +646,9 @@ test('★ 选中的已不在工作区 → 回退第一个；工作区空 → 空
 
   mod.apply(ctx, { dshHome: home, projectRoot: '' });
   await new Promise((r) => setTimeout(r, 400));
-  const svc = mod.getService();
-  assert.equal(svc.projectBound?.reason, 'selected-missing');
-  assert.equal(svc.projectRoot, join(box.projectRoot, 'a'), '回退到第一个');
+  const state = mod.getProjectState();
+  assert.equal(state.reason, 'selected-missing');
+  assert.equal(state.defaultRoot, join(box.projectRoot, 'a'), '回退到第一个');
   for (const fn of ctx.__cleanups) fn();
 
   const ctx2 = fakeCtx();
@@ -649,10 +657,153 @@ test('★ 选中的已不在工作区 → 回退第一个；工作区空 → 空
   mod.__setRetryOptionsForTest({ attempts: 2, delayMs: 10 });
   mod.apply(ctx2, { dshHome: join(box.dshHome, 'empty-ws-home'), projectRoot: '' });
   await new Promise((r) => setTimeout(r, 250));
-  const svc2 = mod.getService();
-  assert.equal(svc2.projectBound?.reason, 'empty-workspace');
+  const state2 = mod.getProjectState();
+  assert.equal(state2.reason, 'empty-workspace');
+  assert.equal(state2.defaultRoot, '');
   mod.__setRetryOptionsForTest(null);
   for (const fn of ctx2.__cleanups) fn();
+});
+
+test('★ 没跑过步的会话：巡检按它的落盘 cwd 归项目，不落回默认项目', async () => {
+  const ctx = fakeCtx();
+  // 默认项目是别的目录（模拟设置页/工作区默认选中的那个）
+  const otherRoot = join(box.projectRoot, 'default-other');
+  const sessionRoot = join(box.projectRoot, 'from-header');
+  mkdirSync(join(sessionRoot, '.git'), { recursive: true });
+  ctx.workspaceRegistry = { list: () => [{ id: 'w1', path: otherRoot, title: 'other' }] };
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'header-home'), projectRoot: '' });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(mod.getProjectState().defaultRoot, otherRoot, '默认项目先落在工作区第一个');
+
+  // 会话是停着的：只能从落盘会话头取 cwd，不唤醒它。
+  // 真实 cordis 里服务只经 ctx.get 取（未 inject 时点属性会抛），夹具也照这个来。
+  ctx.get = (name) => {
+    if (name !== 'sessionQuery') return undefined;
+    return {
+      async observeSession(id) {
+        if (id === 'sess-never-ran') return { header: { id, cwd: join(sessionRoot, 'sub') } };
+        throw new Error(`unknown session ${id}`);
+      },
+    };
+  };
+
+  const route = ctx.__routes[0];
+  const call = async (method, params) => {
+    const body = JSON.stringify({ method, params: params ?? {} });
+    const req = {
+      method: 'POST',
+      headers: { host: '127.0.0.1:1' },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(body);
+      },
+    };
+    const res = { writeHead(s) { this.status = s; }, end(t) { this.body = t; } };
+    await route.handler(req, res);
+    return JSON.parse(res.body || '{}');
+  };
+
+  const out = await call('browse.databases', { sessionId: 'sess-never-ran' });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(out.root, sessionRoot, `巡检必须按会话的项目走，实际 ${out.root}`);
+  assert.equal(
+    mod.getProjectState().sessions['sess-never-ran'],
+    sessionRoot,
+    '解析完要记住，后续请求不再查落盘',
+  );
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('★ 未 inject 的服务经 ctx.get 取得，解析链不被属性访问中断', async () => {
+  const ctx = fakeCtx();
+  const sessionRoot = join(box.projectRoot, 'strict-svc');
+  mkdirSync(join(sessionRoot, '.git'), { recursive: true });
+
+  // 与 cordis 语义一致：未 inject 的服务点属性抛异常，只有 ctx.get 能取到
+  const SERVICES = {
+    sessions: {
+      get: (id) => (id === 'sess-strict' ? { id, header: { cwd: join(sessionRoot, 'sub') } } : undefined),
+    },
+    workingDirectory: { get: () => join(sessionRoot, 'sub') },
+    sessionQuery: { observeSession: async () => ({ header: { cwd: sessionRoot } }) },
+  };
+  for (const name of Object.keys(SERVICES)) {
+    Object.defineProperty(ctx, name, {
+      configurable: true,
+      get() {
+        throw new Error(`cannot get property "${name}" without inject`);
+      },
+    });
+  }
+  ctx.get = (name) => SERVICES[name];
+
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'strict-home'), projectRoot: '' });
+  await new Promise((r) => setTimeout(r, 200));
+
+  const route = ctx.__routes[0];
+  const call = async (method, params) => {
+    const body = JSON.stringify({ method, params: params ?? {} });
+    const req = {
+      method: 'POST',
+      headers: { host: '127.0.0.1:1' },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(body);
+      },
+    };
+    const res = { writeHead(s) { this.status = s; }, end(t) { this.body = t; } };
+    await route.handler(req, res);
+    return JSON.parse(res.body || '{}');
+  };
+
+  const out = await call('session.diagnose', { sessionId: 'sess-strict' });
+  assert.equal(out.services.sessions, 'yes', '服务必须经 ctx.get 取到，而不是被异常吞掉');
+  assert.equal(out.services.sessionQuery, 'yes');
+
+  const resolved = await call('browse.databases', { sessionId: 'sess-strict' });
+  assert.equal(resolved.root, sessionRoot, `解析链被异常中断会落回默认项目，实际 ${resolved.root}`);
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('★ 闭环窗口：SessionEvent 的 data 形状被正确读取', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'nudge-home'), projectRoot: join(box.projectRoot, 'nudge-proj') });
+  await new Promise((r) => setTimeout(r, 200));
+
+  const svc = mod.getService();
+  assert.ok(svc?.ready, '服务应当就绪');
+
+  const steered = [];
+  const agent = { session: { id: 'sess-nudge' }, steer: (m) => steered.push(m) };
+
+  // 真实的 SessionEvent 形状：{type, seq, time, data}，turn 不在事件上
+  const ev = (type, data) => ({ type, seq: 1, time: Date.now(), data });
+  ctx.emit('session/event', agent.session, ev('turn/start', { turn: 1 }));
+
+  // 有实质操作时窗口里会带上次数
+  for (let i = 0; i < 4; i += 1) {
+    ctx.emit('session/event', agent.session, ev('tool/call', { name: 'edit', callId: `c${i}` }));
+  }
+
+  await ctx.emitAsync('agent/turn-stopping', { agent, turn: 1, signal: { aborted: false } });
+
+  assert.equal(steered.length, 1, '每轮结束都要给一次判断窗口');
+  assert.equal(steered[0].source.segment, 'wrap-up');
+  assert.match(steered[0].content[0].text, /本轮收尾/);
+  assert.match(steered[0].content[0].text, /4 次实质操作/);
+
+  // 同一个 turn 不重复给
+  await ctx.emitAsync('agent/turn-stopping', { agent, turn: 1, signal: { aborted: false } });
+  assert.equal(steered.length, 1, '同一个 turn 不许重复给窗口');
+
+  // 零操作的轮次照样给窗口：判断权在模型，不在计数
+  ctx.emit('session/event', agent.session, ev('turn/start', { turn: 2 }));
+  ctx.emit('session/event', agent.session, ev('tool/call', { name: 'read', callId: 'r1' }));
+  await ctx.emitAsync('agent/turn-stopping', { agent, turn: 2, signal: { aborted: false } });
+  assert.equal(steered.length, 2, '只有读操作的轮次也要给窗口');
+  assert.doesNotMatch(steered[1].content[0].text, /次实质操作/, '零实质操作时不该在标题里编次数');
+
+  for (const fn of ctx.__cleanups) fn();
 });
 
 test('RPC：project.list / project.select', async () => {

@@ -12,14 +12,14 @@ import { test } from 'node:test';
 import { pickWorkspaceProject } from '../src/paths/resolve.js';
 
 const WS = [
-  { id: 'w1', path: 'D:\\Desktop\\dsh-memory-go', title: 'dsh-memory-go' },
-  { id: 'w2', path: 'D:\\Desktop\\models', title: 'models' },
-  { id: 'w3', path: 'D:\\Desktop\\MagicTower', title: 'MagicTower' },
+  { id: 'w1', path: 'D:\\work\\alpha', title: 'alpha' },
+  { id: 'w2', path: 'D:\\work\\beta', title: 'beta' },
+  { id: 'w3', path: 'D:\\work\\gamma', title: 'gamma' },
 ];
 
 test('首次安装（没选过）→ 默认选中工作区第一个', () => {
   const r = pickWorkspaceProject(WS, { id: '', path: '' });
-  assert.equal(r.root, 'D:\\Desktop\\dsh-memory-go');
+  assert.equal(r.root, 'D:\\work\\alpha');
   assert.equal(r.reason, 'initial-default');
   assert.equal(r.workspace.id, 'w1');
 });
@@ -32,12 +32,12 @@ test('没传 selected 也走默认第一个', () => {
 
 test('有持久化选择且仍在工作区 → 用它（按 id）', () => {
   const r = pickWorkspaceProject(WS, { id: 'w2', path: '' });
-  assert.equal(r.root, 'D:\\Desktop\\models');
+  assert.equal(r.root, 'D:\\work\\beta');
   assert.equal(r.reason, 'selected');
 });
 
 test('有持久化选择 → 也能按路径命中', () => {
-  const r = pickWorkspaceProject(WS, { id: '', path: 'D:\\Desktop\\MagicTower' });
+  const r = pickWorkspaceProject(WS, { id: '', path: 'D:\\work\\gamma' });
   assert.equal(r.workspace.id, 'w3');
   assert.equal(r.reason, 'selected');
 });
@@ -49,13 +49,13 @@ test('选中的被移出工作区（id 不在列表）→ 回退到第一个', (
 });
 
 test('选中的路径已不在工作区 → 回退到第一个', () => {
-  const r = pickWorkspaceProject(WS, { id: '', path: 'D:\\Desktop\\deleted-project' });
+  const r = pickWorkspaceProject(WS, { id: '', path: 'D:\\work\\removed' });
   assert.equal(r.workspace.id, 'w1');
   assert.equal(r.reason, 'selected-missing');
 });
 
 test('id 命不中但路径命中 → 仍算选中（避免 id 变更导致误回退）', () => {
-  const r = pickWorkspaceProject(WS, { id: 'stale-id', path: 'D:\\Desktop\\models' });
+  const r = pickWorkspaceProject(WS, { id: 'stale-id', path: 'D:\\work\\beta' });
   assert.equal(r.workspace.id, 'w2');
   assert.equal(r.reason, 'selected');
 });
@@ -74,7 +74,7 @@ test('工作区里有脏数据（没有 path 的）被过滤掉', () => {
 });
 
 test('路径归一化：大小写/斜杠差异不影响命中', () => {
-  const r = pickWorkspaceProject(WS, { id: '', path: 'd:\\desktop\\models\\' });
+  const r = pickWorkspaceProject(WS, { id: '', path: 'd:\\work\\beta\\' });
   assert.equal(r.workspace.id, 'w2');
 });
 

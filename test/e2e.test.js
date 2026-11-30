@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 
 import { makeSandbox, track } from './_sandbox.js';
-import { CAP, L1_MAX, NUDGE_MAX_PER_SESSION, NUDGE_MIN_ACTIVITY, RECENT_N } from '../src/const.js';
+import { CAP, L1_MAX, RECENT_N } from '../src/const.js';
 import { MemoryService, judgeScope } from '../src/memory.js';
 import { estimateTokens } from '../src/inject/render.js';
 
@@ -587,38 +587,38 @@ test('estimateTokens 仍在用（注入预览与预算同源）', () => {
   assert.ok(estimateTokens('中文') > 0);
 });
 
-test('闭环窗口守卫：同 turn 不重复、活动量不足不打扰、会话有上限、刚写过放过', async () => {
+test('闭环窗口：每轮都给判断窗口，只挡同一 turn 重复', async () => {
   const fresh = new MemoryService({ dshHome: box.dshHome, projectRoot: box.projectRoot });
   const r = await fresh.open();
   assert.equal(r.ok, true, r.error);
 
   const sid = 'nudge-guard';
-  // 活动量不足 → 不提醒
-  assert.equal(fresh.shouldNudge(sid, 1, 0).nudge, false);
-  assert.equal(fresh.shouldNudge(sid, 1, NUDGE_MIN_ACTIVITY - 1).nudge, false);
+  // 零操作也照样给窗口：判断权在模型，不在计数
+  assert.equal(fresh.shouldNudge(sid, 1, 0).nudge, true);
+  assert.equal(fresh.shouldNudge(sid, 1, 999).nudge, true);
 
-  // 活动量够了 → 提醒
-  assert.equal(fresh.shouldNudge(sid, 1, NUDGE_MIN_ACTIVITY).nudge, true);
-
-  // 标记后同 turn 不再提醒
+  // 标记后同 turn 不再给（turn-stopping 可能因重试触发两次）
   fresh.markNudged(sid, 1);
-  assert.equal(fresh.shouldNudge(sid, 1, NUDGE_MIN_ACTIVITY).nudge, false);
-  assert.equal(fresh.shouldNudge(sid, 1, NUDGE_MIN_ACTIVITY).reason, 'already-nudged-this-turn');
+  assert.equal(fresh.shouldNudge(sid, 1, 999).nudge, false);
+  assert.equal(fresh.shouldNudge(sid, 1, 999).reason, 'already-nudged-this-turn');
 
-  // 换 turn 可以再提醒
-  assert.equal(fresh.shouldNudge(sid, 2, NUDGE_MIN_ACTIVITY).nudge, true);
+  // 换 turn 继续给，不受会话上限影响
+  for (let i = 2; i <= 20; i += 1) {
+    assert.equal(fresh.shouldNudge(sid, i, 0).nudge, true, `turn ${i} 应当照常给窗口`);
+    fresh.markNudged(sid, i);
+  }
 
-  // 会话上限：达到 NUDGE_MAX_PER_SESSION 后不再提醒
-  for (let i = 2; i <= NUDGE_MAX_PER_SESSION; i += 1) fresh.markNudged(sid, i);
-  assert.equal(fresh.shouldNudge(sid, 99, NUDGE_MIN_ACTIVITY).reason, 'session-cap');
-
-  // 刚写过 → 放过（用另一个会话，避免受上面计数影响）
+  // 刚写过记忆不影响下一轮照样给窗口（写入冷却已废弃）
   const sid2 = 'nudge-recent-write';
   fresh.write(
     { layer: 'L3', kind: 'tech', claim: '刚写过的结论', evidence: 'x.md', scope: 'project' },
     { sessionId: sid2 },
   );
-  assert.equal(fresh.shouldNudge(sid2, 1, NUDGE_MIN_ACTIVITY).reason, 'recently-written');
+  assert.equal(fresh.shouldNudge(sid2, 1, 0).nudge, true, '刚写过也要给窗口，由模型自己判断要不要再写');
+
+  // 关掉开关就不给
+  fresh.setEnabled(false);
+  assert.equal(fresh.shouldNudge(sid2, 2, 0).reason, 'disabled');
 
   fresh.close();
 });

@@ -189,8 +189,8 @@ At most 8 L1 topics per scope. An L3 may omit `parent`.
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `true` | Auto-injection on/off; tools keep working and no row is removed |
-| `projectRoot` | `''` | Pin the project root; empty follows the workspace selection |
-| `selectedProject` | `''` | Project chosen in Settings |
+| `projectRoot` | `''` | Pin the project root; empty resolves per session from its working directory |
+| `selectedProject` | `''` | Project chosen in Settings (Settings and context-free entry points only) |
 | `injectMaxTokens` | `1200` | Token ceiling for the opening brief |
 | `personaMaxTokensEach` | `200` | Injection ceiling per persona file |
 
@@ -206,6 +206,8 @@ A `Memory` section with four tabs:
 ## The Memory tab in a session
 
 Every session's tab row gains a `Memory` tab after `Trajectory`. It reads `.dsh/memory/*.db` directly and is **read-only**: it writes nothing and changes no entry.
+
+It shows the databases of **the project this session belongs to**, not the one picked in Settings: switch to a session in another project and the tab follows. With `projectRoot` empty, the project comes from the session's own working directory (nearest `.git` boundary).
 
 - The left rail lists databases and their tables: `project.db` (project memory), `local.db` (this machine), plus an `Other memory` group when the folder holds more. Only real tables appear; search indexes are left out.
 - The right side shows every column of the selected table. Column widths drag, and a cell shows its full value on hover.

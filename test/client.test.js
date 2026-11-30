@@ -7,13 +7,70 @@
 //   - 所有可见文案里没有禁用词。
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
 import { PROJECT_ROOT } from './_sandbox.js';
 
 const CLIENT_PATH = join(PROJECT_ROOT, 'plugin', 'client', 'client.js');
+
+/**
+ * 定位 DSH 主题包里的 client.js。
+ *
+ * 顺序：DSH_THEME_PATH 直接给文件 → DSH_CHECKOUT 给 checkout 根 → 仓库祖先及其
+ * resources/app/dsh → 各环境变量给出的安装根 → 各盘符下的 Program Files 与
+ * 用户程序目录。都找不到返回空串，调用方显式 skip。
+ *
+ * @returns {string}
+ */
+function themeClientPath() {
+  /** @type {string[]} */
+  const candidates = [];
+  const direct = process.env.DSH_THEME_PATH;
+  if (direct) candidates.push(direct);
+
+  /** @type {string[]} */
+  const roots = [];
+  if (process.env.DSH_CHECKOUT) roots.push(process.env.DSH_CHECKOUT);
+  let dir = PROJECT_ROOT;
+  for (let i = 0; i < 8; i += 1) {
+    roots.push(dir);
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  // DSH 装在仓库之外时：从每个祖先再探一层 resources/app/dsh
+  for (const root of [...roots]) {
+    roots.push(join(root, 'resources', 'app', 'dsh'));
+  }
+
+  /** @type {string[]} */
+  const bases = [];
+  for (const key of ['LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'ProgramFiles', 'ProgramW6432']) {
+    const value = process.env[key];
+    if (value) bases.push(value);
+  }
+  // 非系统盘安装：枚举存在的盘符下的常见安装根，不依赖具体盘符
+  for (const letter of 'CDEFGHIJ') {
+    bases.push(`${letter}:\\Program Files`);
+    bases.push(`${letter}:\\Program Files (x86)`);
+  }
+  for (const base of bases) {
+    roots.push(join(base, 'DeepSeek Harness', 'resources', 'app', 'dsh'));
+  }
+
+  for (const root of roots) {
+    candidates.push(
+      join(root, 'node_modules', '@deepseek-ai', 'dsh-client-ui-theme', 'lib', 'client.js'),
+    );
+  }
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return '';
+}
 
 /**
  * 在伪浏览器环境里加载 client bundle。
@@ -148,27 +205,18 @@ test('不许有硬编码颜色（暗色主题下会变成深底深字）', () =>
   assert.deepEqual(found, [], `client.js 里出现硬编码颜色：${found.join(', ')}`);
 });
 
-test('用到的每个设计令牌都真实存在于 DSH 主题里', () => {
+test('用到的每个设计令牌都真实存在于 DSH 主题里', (t) => {
   const source = readFileSync(CLIENT_PATH, 'utf8');
-  const themePath = join(
-    'D:\\',
-    'Program Files',
-    'DeepSeek Harness',
-    'resources',
-    'app',
-    'dsh',
-    'node_modules',
-    '@deepseek-ai',
-    'dsh-client-ui-theme',
-    'lib',
-    'client.js',
-  );
+  const themePath = themeClientPath();
+  if (themePath === '') {
+    t.skip('未找到 DSH 主题包：设置 DSH_THEME_PATH 或 DSH_CHECKOUT 后再跑');
+    return;
+  }
 
   let themeSource;
   try {
     themeSource = readFileSync(themePath, 'utf8');
   } catch {
-    // 没装 DSH 的环境跳过这条（不假装通过，明确 skip）
     return;
   }
 
@@ -184,20 +232,12 @@ test('用到的每个设计令牌都真实存在于 DSH 主题里', () => {
   assert.deepEqual(missing, [], `这些令牌主题里没有：${missing.join(', ')}`);
 });
 
-test('每个颜色令牌在亮色与暗色两套主题下都解析得到具体值', () => {
-  const themePath = join(
-    'D:\\',
-    'Program Files',
-    'DeepSeek Harness',
-    'resources',
-    'app',
-    'dsh',
-    'node_modules',
-    '@deepseek-ai',
-    'dsh-client-ui-theme',
-    'lib',
-    'client.js',
-  );
+test('每个颜色令牌在亮色与暗色两套主题下都解析得到具体值', (t) => {
+  const themePath = themeClientPath();
+  if (themePath === '') {
+    t.skip('未找到 DSH 主题包：设置 DSH_THEME_PATH 或 DSH_CHECKOUT 后再跑');
+    return;
+  }
   let txt;
   try {
     txt = readFileSync(themePath, 'utf8');
@@ -295,16 +335,17 @@ test('★ 主按钮文字必须用会翻转的令牌，不能用恒白的 label-
   );
 });
 
-test('★ 主按钮在暗色主题下确实达到 4.5:1 对比（用真实主题值算）', () => {
-  const themePath = join(
-    'D:\\', 'Program Files', 'DeepSeek Harness', 'resources', 'app', 'dsh',
-    'node_modules', '@deepseek-ai', 'dsh-client-ui-theme', 'lib', 'client.js',
-  );
+test('★ 主按钮在暗色主题下确实达到 4.5:1 对比（用真实主题值算）', (t) => {
+  const themePath = themeClientPath();
+  if (themePath === '') {
+    t.skip('未找到 DSH 主题包：设置 DSH_THEME_PATH 或 DSH_CHECKOUT 后再跑');
+    return;
+  }
   let txt;
   try {
     txt = readFileSync(themePath, 'utf8');
   } catch {
-    return; // 没有 DSH 的环境跳过
+    return;
   }
 
   const statics = txt.slice(0, txt.indexOf('body{--dsw-alias-bg-base:'));
@@ -620,15 +661,16 @@ test('★ 注册了 conversation.view「记忆」，落在轨迹之后', () => {
   assert.equal(dict.browseTab, '记忆');
 });
 
-test('★ 巡检首帧不预取数据：只拉库清单', () => {
+test('★ 巡检首帧不预取数据：只拉库清单，且按会话要项目', () => {
   const source = readFileSync(CLIENT_PATH, 'utf8');
   const block = /function BrowseTab\([\s\S]*?\n    \}/.exec(source)?.[0];
   assert.ok(block, '找不到 BrowseTab');
 
   // 进页只发一个 browse.databases；表清单要点开库才拉，行要点表才拉
-  const firstEffect = /React\.useEffect\(\(\) => \{[\s\S]*?\}, \[\]\);/.exec(block)?.[0];
+  const firstEffect = /React\.useEffect\(\(\) => \{[\s\S]*?\}, \[sessionId\]\);/.exec(block)?.[0];
   assert.ok(firstEffect, '找不到首次挂载的 effect');
-  assert.match(firstEffect, /rpc\('browse\.databases'\)/, '首次挂载必须拉库清单');
+  assert.match(firstEffect, /rpc\('browse\.databases'/, '首次挂载必须拉库清单');
+  assert.match(firstEffect, /sessionId/, '库清单请求必须带会话身份，否则会读到默认项目的库');
   assert.doesNotMatch(firstEffect, /browse\.page/, '首次挂载不许预取任何行');
   assert.doesNotMatch(firstEffect, /browse\.tables/, '首次挂载不许预取表清单');
 
@@ -637,6 +679,24 @@ test('★ 巡检首帧不预取数据：只拉库清单', () => {
 
   // 行只在选中表且缓存为空时拉
   assert.match(block, /if \(slot\.data\) \{[\s\S]{0,300}?return;/, '已有缓存时选表不许重新取数');
+});
+
+test('★ 巡检的每个请求都带会话身份（串台防线）', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  const block = /function BrowseTab\([\s\S]*?\n    \}/.exec(source)?.[0];
+  assert.ok(block, '找不到 BrowseTab');
+
+  // 三个 browse RPC 都必须带 sessionId
+  for (const method of ['browse.databases', 'browse.tables', 'browse.page']) {
+    const call = new RegExp(`rpc\\('${method.replace('.', '\\.')}', \\{([\\s\\S]{0,400}?)\\}\\)`).exec(block);
+    assert.ok(call, `找不到 ${method} 调用`);
+    assert.match(call[1], /sessionId/, `${method} 必须带 sessionId`);
+  }
+
+  // SSE 也必须按会话订阅，否则变更会串到别的项目
+  assert.match(block, /subscribeChanges\(\{\s*\n?\s*sessionId/, '变更流必须按会话订阅');
+  const sub = /const url = sid === '' \? EVENTS : `\$\{EVENTS\}\?session=\$\{encodeURIComponent\(sid\)\}`;/.exec(source);
+  assert.ok(sub, 'SSE 地址必须带 session 查询串');
 });
 
 test('★ 只读：客户端没有任何写方法', () => {

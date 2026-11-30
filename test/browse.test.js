@@ -203,26 +203,28 @@ test('BrowseHost：巡检 RPC 只读分派，写事件从服务流进 SSE', asyn
   const projectRoot = join(box.projectRoot, 'host-proj');
   mkdirSync(join(projectRoot, '.dsh', 'memory'), { recursive: true });
   const svc = await createMemoryService({ dshHome: join(box.dshHome, 'host-home'), projectRoot });
-  const host = new BrowseHost({ svc });
+  const rootOf = new Map([['sess-1', projectRoot]]);
+  const host = new BrowseHost({ resolveRoot: (sid) => rootOf.get(sid) ?? projectRoot });
 
-  // 库 / 表 / 页三个方法都通
-  const dbs = await host.rpc('browse.databases', {});
+  // 库 / 表 / 页三个方法都通，且回带解析出来的项目根
+  const dbs = await host.rpc('browse.databases', { sessionId: 'sess-1' });
   assert.equal(dbs.ok, true);
+  assert.equal(dbs.root, projectRoot, '巡检必须按会话解析项目，不能落进程级默认');
   assert.deepEqual(dbs.groups.map((g) => g.key), ['project', 'local']);
 
-  const tables = await host.rpc('browse.tables', { db: 'project.db' });
+  const tables = await host.rpc('browse.tables', { db: 'project.db', sessionId: 'sess-1' });
   assert.equal(tables.ok, true);
   assert.deepEqual(tables.tables.map((t) => t.name), ['fact', 'snapshot', 'feedback', 'meta']);
 
   // 未知方法与越权表名都被挡住
-  assert.equal((await host.rpc('browse.write', {})).ok, false);
-  assert.equal((await host.rpc('browse.page', { db: 'project.db', table: 'fact_fts' })).ok, false);
-  assert.equal((await host.rpc('browse.page', { db: '../../etc/passwd', table: 'fact' })).ok, false);
+  assert.equal((await host.rpc('browse.write', { sessionId: 'sess-1' })).ok, false);
+  assert.equal((await host.rpc('browse.page', { db: 'project.db', table: 'fact_fts', sessionId: 'sess-1' })).ok, false);
+  assert.equal((await host.rpc('browse.page', { db: '../../etc/passwd', table: 'fact', sessionId: 'sess-1' })).ok, false);
 
   // 挂一个假 SSE 客户端，收货
   /** @type {string[]} */
   const frames = [];
-  const req = { method: 'GET', on() {} };
+  const req = { method: 'GET', url: '/dsh-memory-go/events?session=sess-1', on() {} };
   const res = {
     writeHead() {},
     write(chunk) {
@@ -231,10 +233,12 @@ test('BrowseHost：巡检 RPC 只读分派，写事件从服务流进 SSE', asyn
     },
     end() {},
   };
-  host.handler(req, res);
+  // 挂载会先解析项目（可能查落盘会话头），是异步的
+  await host.openStream('sess-1', req, res);
   assert.ok(frames.some((f) => f.startsWith(': connected')), '连上要先发一行注释');
 
-  // 进程内写 → MemoryService.notify → feed → SSE
+  // 进程内写 → MemoryService.notify → registry.onChange → feed → SSE
+  svc.changeSink = (event) => host.publish({ ...event, root: projectRoot });
   svc.write({ layer: 'L1', claim: '从服务写入', scope: 'project' });
   assert.ok(
     frames.some((f) => f.includes('event: change') && f.includes('"table":"fact"')),
@@ -242,12 +246,11 @@ test('BrowseHost：巡检 RPC 只读分派，写事件从服务流进 SSE', asyn
   );
 
   // 只读：巡检连接写库会抛
-  const conn = await host.browser.open(join(projectRoot, '.dsh', 'memory', 'project.db'));
+  const conn = await host.browserFor(projectRoot).open(join(projectRoot, '.dsh', 'memory', 'project.db'));
   assert.throws(() => conn.exec('DELETE FROM fact'), /readonly|read-only|attempt to write/i);
 
   host.dispose();
   svc.close();
-  assert.equal(svc.changeSink, null, 'dispose 要把服务的出口摘掉');
 });
 
 test('变更流端点路径固定，Client 面按同一常量订阅', () => {
@@ -256,28 +259,78 @@ test('变更流端点路径固定，Client 面按同一常量订阅', () => {
   assert.ok(client.includes(`'${EVENTS_PATH}'`), 'client 里的 EVENTS 常量必须与 Host 一致');
 });
 
-test('换项目：巡检连接与监视线一起搬走，旧基线清空', async () => {
+test('★ 串台回归：两个项目的会话各自读到自己的库，数据不串', async () => {
+  const rootA = join(box.projectRoot, 'iso-a');
+  const rootB = join(box.projectRoot, 'iso-b');
+  mkdirSync(join(rootA, '.dsh', 'memory'), { recursive: true });
+  mkdirSync(join(rootB, '.dsh', 'memory'), { recursive: true });
+
+  // A 项目里写一条只有 A 才该看到的结论
+  const svcA = await createMemoryService({ dshHome: join(box.dshHome, 'iso-home'), projectRoot: rootA });
+  svcA.write({ layer: 'L1', claim: 'A 项目的分类', scope: 'project' });
+  svcA.close();
+  const svcB = await createMemoryService({ dshHome: join(box.dshHome, 'iso-home'), projectRoot: rootB });
+  svcB.write({ layer: 'L1', claim: 'B 项目的分类', scope: 'project' });
+  svcB.close();
+
+  const bound = new Map([
+    ['sess-a', rootA],
+    ['sess-b', rootB],
+    // 一个从没见过的会话（例如别的项目刚打开）：不许被当成 A
+    ['sess-x', ''],
+  ]);
+  const host = new BrowseHost({ resolveRoot: (sid) => bound.get(sid) ?? '' });
+
+  const pageA = await host.rpc('browse.page', { db: 'project.db', table: 'fact', sessionId: 'sess-a' });
+  const pageB = await host.rpc('browse.page', { db: 'project.db', table: 'fact', sessionId: 'sess-b' });
+  assert.equal(pageA.ok, true, JSON.stringify(pageA));
+  assert.equal(pageB.ok, true, JSON.stringify(pageB));
+
+  const claimsOf = (page) => {
+    // rows 的第一格是 rowid（rowidColumn 为真时），列序要跟着偏移
+    const at = page.columns.findIndex((c) => c.name === 'claim') + (page.rowidColumn ? 1 : 0);
+    return page.rows.map((r) => r[at]?.v);
+  };
+  assert.deepEqual(claimsOf(pageA), ['A 项目的分类']);
+  assert.deepEqual(claimsOf(pageB), ['B 项目的分类'], 'B 会话必须看到 B 自己的数据');
+
+  // 无主会话不落回任何一个项目，明确拒绝
+  const stray = await host.rpc('browse.page', { db: 'project.db', table: 'fact', sessionId: 'sess-x' });
+  assert.equal(stray.ok, false);
+  assert.equal(stray.code, 'E_NO_PROJECT', '未绑定的会话不许默默落到别的项目');
+
+  host.dispose();
+  // 巡检连接按项目缓存，收摊必须全关，否则 Windows 上句柄留着、文件删不掉
+  assert.equal(host.browsers.size, 0, 'dispose 要关掉所有项目的巡检连接');
+});
+
+test('换项目：两个项目各走各的连接池与监视线，互不串台', async () => {
   const rootA = join(box.projectRoot, 'move-a');
   const rootB = join(box.projectRoot, 'move-b');
   mkdirSync(join(rootA, '.dsh', 'memory'), { recursive: true });
   mkdirSync(join(rootB, '.dsh', 'memory'), { recursive: true });
 
-  const svc = await createMemoryService({ dshHome: join(box.dshHome, 'move-home'), projectRoot: rootA });
-  const host = new BrowseHost({ svc });
-  const a = await host.rpc('browse.databases', {});
-  assert.equal(a.dir, join(rootA, '.dsh', 'memory'));
+  /** @type {Map<string, string>} */
+  const bound = new Map([
+    ['sess-a', rootA],
+    ['sess-b', rootB],
+  ]);
+  const host = new BrowseHost({ resolveRoot: (sid) => bound.get(sid) ?? '' });
 
-  const feed = host.feed;
-  const seenBefore = feed.seen;
-  feed.seen.set('project.db', 42);
+  const a = await host.rpc('browse.databases', { sessionId: 'sess-a' });
+  assert.equal(a.dir, join(rootA, '.dsh', 'memory'), 'A 会话必须读 A 项目');
+  const b = await host.rpc('browse.databases', { sessionId: 'sess-b' });
+  assert.equal(b.dir, join(rootB, '.dsh', 'memory'), 'B 会话必须读 B 项目，不能串到 A');
 
-  svc.projectRoot = rootB;
-  const b = await host.rpc('browse.databases', {});
-  assert.equal(b.dir, join(rootB, '.dsh', 'memory'), '巡检目录要跟着项目走');
-  assert.equal(host.feed, feed, '换项目不该换掉同一个监视器对象');
-  assert.equal(feed.dir, join(rootB, '.dsh', 'memory'), '监视线目录要跟着项目走');
-  assert.equal(feed.seen.size, 0, '旧项目的 data_version 基线必须清空，否则新项目首帧会误判');
+  // 两个项目各有一条监视线，基线互不共享
+  assert.equal(host.feeds.size, 2, '每个项目一条监视线');
+  host.feedFor(rootA).seen.set('project.db', 42);
+  assert.equal(host.feedFor(rootB).seen.has('project.db'), false, 'B 的基线不该被 A 的污染');
+
+  // 没有会话身份时不瞎指：交给 resolveRoot 决定（这里是空 = 没有项目）
+  const none = await host.rpc('browse.databases', {});
+  assert.equal(none.ok, false);
+  assert.equal(none.code, 'E_NO_PROJECT');
 
   host.dispose();
-  svc.close();
 });

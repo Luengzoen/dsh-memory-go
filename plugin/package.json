@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-go",
-  "version": "0.0.15",
+  "version": "0.0.16",
   "license": "MIT",
   "author": "Luengzoen",
   "description": "Project-scoped cross-session memory for DeepSeek Harness: discrete facts, mandatory evidence, never-expiring truth.",

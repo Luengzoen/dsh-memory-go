@@ -2235,17 +2235,21 @@ window.__ModuleLoader__.load({
     /**
      * 一条 SSE 订阅：挂着这个 tab 时连，切走就断。
      *
-     * @param {{onEvent: (event: any) => void, onState?: (open: boolean) => void}} p
+     * 订阅按会话走——同一条长连接只推本会话所属项目的变更。
+     *
+     * @param {{sessionId?: string, onEvent: (event: any) => void, onState?: (open: boolean) => void}} p
      * @returns {() => void}
      */
-    function subscribeChanges({ onEvent, onState }) {
+    function subscribeChanges({ sessionId, onEvent, onState }) {
       if (typeof EventSource === 'undefined') {
         if (onState) onState(false);
         return () => {};
       }
+      const sid = String(sessionId ?? '');
+      const url = sid === '' ? EVENTS : `${EVENTS}?session=${encodeURIComponent(sid)}`;
       let source;
       try {
-        source = new EventSource(EVENTS);
+        source = new EventSource(url);
       } catch {
         if (onState) onState(false);
         return () => {};
@@ -2315,10 +2319,16 @@ window.__ModuleLoader__.load({
     /**
      * 记忆巡检：整个 tab。
      *
-     * @param {{t?: Function}} props
+     * 项目由宿主按 sessionId 解析：不传这个字段就落回设置页的默认项目，
+     * 于是「在 A 项目的会话里打开 tab，看到的却是 B 项目的库」。
+     *
+     * props 是 conversation.view 的标准会话注入面：sessionId 由宿主给出。
+     *
+     * @param {{t?: Function, sessionId?: string}} props
      */
     function BrowseTab(props) {
       const t = props.t ?? ((k) => zh[k] ?? k);
+      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
       const [files, setFiles] = React.useState(browseCache.files);
       const [error, setError] = React.useState('');
       const [openDbs, setOpenDbs] = React.useState(() => new Set());
@@ -2343,7 +2353,7 @@ window.__ModuleLoader__.load({
         let alive = true;
         (async () => {
           try {
-            const out = await rpc('browse.databases');
+            const out = await rpc('browse.databases', { sessionId });
             if (!alive) return;
             if (!out.ok) {
               setError(out.message || t('loadFailed'));
@@ -2365,7 +2375,7 @@ window.__ModuleLoader__.load({
         return () => {
           alive = false;
         };
-      }, []);
+      }, [sessionId]);
 
       /** 展开某个库：表清单每库只取一次。 */
       const toggleDb = React.useCallback(
@@ -2382,7 +2392,7 @@ window.__ModuleLoader__.load({
             browseCache.fetching.add(db);
             forceTables();
             try {
-              const out = await rpc('browse.tables', { db });
+              const out = await rpc('browse.tables', { db, sessionId });
               if (out.ok) browseCache.tables.set(db, out.tables ?? []);
               else setError(out.message || t('loadFailed'));
             } catch (err) {
@@ -2393,7 +2403,7 @@ window.__ModuleLoader__.load({
             forceTables();
           }
         },
-        [openDbs, t],
+        [openDbs, sessionId, t],
       );
 
       /** 取一页：anchor=null 是最新一页；offset 只给 WITHOUT ROWID 的表兜底。 */
@@ -2407,6 +2417,7 @@ window.__ModuleLoader__.load({
             const out = await rpc('browse.page', {
               db,
               table,
+              sessionId,
               anchor,
               limit: 100,
               offset: opts.offset ?? 0,
@@ -2441,7 +2452,7 @@ window.__ModuleLoader__.load({
             if (!silent) setLoading(false);
           }
         },
-        [t],
+        [sessionId, t],
       );
 
       /** 选中一张表：首次取数，其余时刻用缓存。 */
@@ -2519,6 +2530,7 @@ window.__ModuleLoader__.load({
       /** 变更流：同锚点静默重取（窗口不动），新行进胶囊计数。 */
       React.useEffect(() => {
         const stop = subscribeChanges({
+          sessionId,
           onState: setLive,
           onEvent: (event) => {
             const { db, table } = selRef.current;
@@ -2547,7 +2559,7 @@ window.__ModuleLoader__.load({
           }
           stop();
         };
-      }, [fetchPage]);
+      }, [fetchPage, sessionId]);
 
       const groups = files?.groups ?? [];
       const columns = page?.columns ?? [];
