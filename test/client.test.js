@@ -602,3 +602,241 @@ test('roster：组件渲染不抛（用替身 React 走一遍四个 tab）', () 
   assert.ok(tree, '组件返回空');
   assert.equal(typeof tree, 'object');
 });
+
+test('★ 注册了 conversation.view「记忆」，落在轨迹之后', () => {
+  const { slots, locales } = loadClientBundle();
+  const view = slots.find((s) => s.options?.name === 'conversation.view');
+  assert.ok(view, '没有注册 conversation.view（会话顶部不会出现「记忆」tab）');
+  assert.equal(view.options.id, 'memory-browse');
+  // chat=0 / trajectory=10 / 我们 20 / stats=40，order 必须卡在轨迹之后
+  assert.equal(view.options.order, 20, 'order 决定 tab 位置，必须大于轨迹的 10');
+  assert.equal(view.options.locale, 'settings.memory');
+  assert.equal(typeof view.options.label, 'function');
+  assert.equal(view.options.label(), '记忆');
+  assert.equal(typeof view.component, 'function');
+
+  // 用同一份字典断言，避免与 label 脱钩
+  const dict = locales.find((l) => l.ns === 'settings.memory').dicts.zh;
+  assert.equal(dict.browseTab, '记忆');
+});
+
+test('★ 巡检首帧不预取数据：只拉库清单', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  const block = /function BrowseTab\([\s\S]*?\n    \}/.exec(source)?.[0];
+  assert.ok(block, '找不到 BrowseTab');
+
+  // 进页只发一个 browse.databases；表清单要点开库才拉，行要点表才拉
+  const firstEffect = /React\.useEffect\(\(\) => \{[\s\S]*?\}, \[\]\);/.exec(block)?.[0];
+  assert.ok(firstEffect, '找不到首次挂载的 effect');
+  assert.match(firstEffect, /rpc\('browse\.databases'\)/, '首次挂载必须拉库清单');
+  assert.doesNotMatch(firstEffect, /browse\.page/, '首次挂载不许预取任何行');
+  assert.doesNotMatch(firstEffect, /browse\.tables/, '首次挂载不许预取表清单');
+
+  // 表清单只在缓存里没有时才拉（每库一次）
+  assert.match(block, /!browseCache\.tables\.has\(db\)/, '表清单必须查缓存');
+
+  // 行只在选中表且缓存为空时拉
+  assert.match(block, /if \(slot\.data\) \{[\s\S]{0,300}?return;/, '已有缓存时选表不许重新取数');
+});
+
+test('★ 只读：客户端没有任何写方法', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  for (const method of ['facts.write', 'facts.forget', 'facts.restore', 'tree.create', 'tree.updateSummary']) {
+    // 设置页里存在是允许的，但 BrowseTab 里不许出现
+    const block = /function BrowseTab\([\s\S]*?\n    \}/.exec(source)?.[0];
+    assert.doesNotMatch(block, new RegExp(method.replace('.', '\\.')), `巡检 tab 出现写方法 ${method}`);
+  }
+  const block = /function BrowseTab\([\s\S]*?\n    \}/.exec(source)?.[0];
+  const calls = [...block.matchAll(/rpc\('([^']+)'/g)].map((m) => m[1]);
+  assert.ok(calls.length >= 3, '至少要有 databases / tables / page 三个调用');
+  for (const name of calls) {
+    assert.ok(name.startsWith('browse.'), `巡检 tab 只能调 browse.* ，出现了 ${name}`);
+  }
+});
+
+test('★ 刷新按钮同时做两件事：回第一页 + 重取', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  const block = /const onRefresh = \(\) => \{[\s\S]*?\n      \};/.exec(source)?.[0];
+  assert.ok(block, '找不到 onRefresh');
+  assert.match(block, /slot\.stack = \[null\]/, '刷新必须把锚点栈清回第一页');
+  assert.match(block, /fetchPage\(db, table, null\)/, '刷新必须重取首页');
+});
+
+test('★ 新写入不顶动窗口：胶囊计数 + 顶行锚点重取', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  const block = /function BrowseTab\([\s\S]*?\n    \}/.exec(source)?.[0];
+
+  // 插入/删除只加计数，不重取
+  assert.match(block, /event\.op === 'insert'[\s\S]{0,120}?setPending\(/, '插入必须只进胶囊计数');
+  // 更新才重取，且用 topAnchor 而不是当前栈顶
+  assert.match(block, /const top = slot\.data\?\.topAnchor/, '更新重取必须用窗口顶行锚点');
+  // 胶囊点击 = 刷新
+  assert.match(block, /style: S\.bCapsule[\s\S]{0,200}?onClick: onRefresh/, '胶囊点一下要回到第一页');
+});
+
+test('★ 表格：表头吸顶、列宽可拖、单元格带 title', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  assert.match(source, /bTh:\s*\{[\s\S]{0,220}?position:\s*'sticky'/, '表头必须吸顶');
+  assert.match(source, /bTh:\s*\{[\s\S]{0,260}?top:\s*0/, '表头必须在 top:0');
+  assert.match(source, /function ColHandle/, '缺列宽拖拽手柄');
+  assert.match(source, /cursor:\s*'col-resize'/, '拖拽手柄要有 col-resize 光标');
+  assert.match(source, /title:\s*isNull \? '' : text/, '单元格必须带原生 title');
+  assert.match(source, /colgroup/, '列宽必须走 colgroup');
+});
+
+test('★ 表格两轴内滚：容器占满剩余高度，滚动不落到页面', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+
+  // 表格容器自己是滚动口，两轴都是 auto
+  const wrap = /bTableWrap:\s*\{[\s\S]*?\n      \},/.exec(source)?.[0];
+  assert.ok(wrap, '找不到 bTableWrap');
+  assert.match(wrap, /overflow:\s*'auto'/, '表格容器必须两轴内滚');
+  assert.match(wrap, /flex:\s*'1 1 auto'/, '容器要吃掉剩余高度');
+  assert.match(wrap, /minHeight:\s*0/, 'minHeight: 0 才允许内部收缩');
+
+  // 根容器：撑满、裁切、并把输入框高度让出来
+  const root = /bRoot:\s*\{[\s\S]*?\n      \},/.exec(source)?.[0];
+  assert.ok(root, '找不到 bRoot');
+  assert.match(root, /overflow:\s*'hidden'/, '根容器不该整页滚动');
+  assert.match(root, /height:\s*'100%'/);
+  assert.match(
+    root,
+    /paddingBottom:\s*'calc\(var\(--dsh-composer-height/,
+    '底部要让出浮动输入框的高度，否则最后几行被盖住',
+  );
+
+  // 视图必须声明 composer overlay，宿主才会给它一条定高轨道
+  assert.match(
+    source,
+    /'data-conversation-composer-overlay': ''/,
+    '没有这个属性，外层是 min-height: auto，内滚动得不到高度',
+  );
+});
+
+test('★ 滚动条：非原生样式，细滑块、无箭头、颜色走令牌', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+
+  assert.match(source, /function installScrollbarStyle/, '缺滚动条样式注入');
+  assert.match(source, /::-webkit-scrollbar-thumb/, '缺滑块样式');
+  assert.match(source, /::-webkit-scrollbar-button[\s\S]{0,80}display:\s*none/, '箭头要去掉');
+  assert.match(source, /::-webkit-scrollbar\s*\{[\s\S]{0,80}width:\s*10px/, '滚动条要细');
+
+  // 关键：不能同时写 scrollbar-width，否则 Chrome 会忽略 webkit 伪元素
+  const css = /const SCROLLBAR_CSS = `([\s\S]*?)`;/.exec(source)?.[1];
+  assert.ok(css, '找不到滚动条样式字符串');
+  assert.doesNotMatch(css, /scrollbar-width\s*:/, '写了 scrollbar-width 会让 webkit 伪元素失效');
+  assert.doesNotMatch(css, /scrollbar-color\s*:/, '同上，标准属性会压掉自定义样式');
+
+  // 滑块颜色来自令牌，不能写字面量
+  assert.match(css, /background-color:\s*\$\{T\./, '滑块颜色必须经令牌');
+  // 注入的 style 带 data-plugin，卸载时按属性摘除
+  assert.match(source, /data-plugin'?,?\s*'dsh-memory-go'/, '注入的样式要能按插件归属摘除');
+});
+
+test('★ 一级导航是中文名，不暴露 .db 文件名', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  const block = /function BrowseTab\([\s\S]*?\n    \}/.exec(source)?.[0];
+  assert.ok(block, '找不到 BrowseTab');
+
+  // 导航里出现 file.name 就是把 .db 暴露出来了
+  assert.doesNotMatch(block, /file\.name/, '一级导航不许渲染库文件名');
+  // 一级用 groupLabel，二级才是表名
+  assert.match(block, /groupLabel\(t, group\.key\)/, '一级导航必须走中文名映射');
+  assert.match(block, /label:\s*tb\.name/, '二级导航才是表名');
+
+  // 映射函数本身
+  const fn = /function groupLabel\(t, key\) \{[\s\S]*?\n    \}/.exec(source)?.[0];
+  assert.ok(fn, '找不到 groupLabel');
+  assert.match(fn, /groupProject/);
+  assert.match(fn, /groupLocal/);
+  assert.match(fn, /groupOther/);
+});
+
+test('★ 二级选中态：蓝色填充 + 前景色文字，对比够', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  const sub = /bSubRow:[\s\S]*?\}\),/.exec(source)?.[0];
+  assert.ok(sub, '找不到 bSubRow');
+  assert.match(sub, /background:\s*active \? T\.selectFill/, '选中要实心填充');
+  assert.match(sub, /color:\s*active \? T\.onSelect/, '选中文字要用前景令牌');
+  // 不能再用中性 brand（暗色下和 hover 分不开）
+  assert.doesNotMatch(sub, /T\.brand/, '选中态不许用中性 brand');
+  // 配方与 DSH 的 ForgeTab 一致
+  assert.match(source, /selectFill:\s*'color-mix\(in srgb, var\(--dsw-alias-button-info-fill\) 92%/);
+  assert.match(source, /onSelect:\s*'var\(--dsw-alias-label-primary-foreground\)'/);
+});
+
+test('★ 导航行有 hover 态，一级与二级都有', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  for (const name of ['bNavRow', 'bSubRow']) {
+    const block = new RegExp(`${name}:.*?\\}\\),`, 's').exec(source)?.[0];
+    assert.ok(block, `找不到 ${name}`);
+    assert.match(block, /hover \? T\.hover/, `${name} 缺 hover 底色`);
+  }
+  assert.match(source, /function NavRow/, '一级导航行组件缺失');
+  assert.match(source, /function SubNavRow/, '二级导航行组件缺失');
+});
+
+test('★ 表头只显示列名，不塞类型后缀', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  // 类型后缀会把 rowid 挤成 ro…，一律不显示
+  assert.doesNotMatch(source, /bThType/, '表头不该再有类型槽位');
+  const th = /h\(\s*'th',[\s\S]{0,700}?ColHandle/.exec(source)?.[0];
+  assert.ok(th, '找不到表头渲染');
+  assert.doesNotMatch(th, /\.type/, '表头渲染不许引用类型');
+});
+
+test('★ 标题行窄了换行，但内部控件各守一行', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  const head = /bHead:\s*\{[\s\S]*?\n      \},/.exec(source)?.[0];
+  assert.ok(head, '找不到 bHead');
+  assert.match(head, /flexWrap:\s*'wrap'/, '窄宽度下整行必须能换行');
+  const actions = /bHeadActions:\s*\{[\s\S]*?\n      \},/.exec(source)?.[0];
+  assert.ok(actions, '找不到 bHeadActions');
+  assert.match(actions, /flexWrap:\s*'nowrap'/, '动作组内部不许拆开');
+  assert.match(actions, /flex:\s*'0 0 auto'/, '动作组不许被压缩');
+  // 标题与计数各自 nowrap，否则会出现「共 78 / 条」这种断字
+  const title = /bTitle:\s*\{[\s\S]*?\n      \},/.exec(source)?.[0];
+  assert.match(title, /whiteSpace:\s*'nowrap'/);
+  const meta = /bMeta:\s*\{[\s\S]*?\n      \},/.exec(source)?.[0];
+  assert.match(meta, /whiteSpace:\s*'nowrap'/);
+});
+
+test('★ 一级导航按组合并，点一下展开该组的库', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  const nav = /\/\/ 左导航：一级是中文名[\s\S]*?\/\/ 右侧表格/.exec(source)?.[0];
+  assert.ok(nav, '找不到导航渲染块');
+  // 分组为单元，组内第一个库作为展开目标
+  assert.match(nav, /const open = group\.files\.some/, '展开态要从组内任一库推出');
+  assert.match(nav, /const target = group\.files\[0\]/, '点一级要落到组内的库上');
+  assert.match(nav, /toggleDb\(target\.key\)/, '点一级就是展开/收起那个库');
+});
+
+test('★ 迟到的响应不许画到别的表上', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  const block = /function BrowseTab\([\s\S]*?\n    \}/.exec(source)?.[0];
+  assert.ok(block, '找不到 BrowseTab');
+  // fetchPage 里必须有「回包时当前选中的仍是这张表」的判定，且排在 setPage 之前
+  const guardIdx = block.indexOf('stillMine');
+  const setIdx = block.indexOf('setPage({ ...out })');
+  assert.ok(guardIdx > 0, '缺少迟到响应的归属判定');
+  assert.ok(setIdx > guardIdx, '归属判定必须在 setPage 之前');
+  assert.match(block, /if \(!stillMine\) return;/, '不属于当前表就丢弃');
+});
+
+test('★ 巡检宽度与行高都在 4px 网格上', () => {
+  const source = readFileSync(CLIENT_PATH, 'utf8');
+  // 侧栏 248、一级行 32、二级行 28、表头 36、单元格 36
+  assert.match(source, /bNav:\s*\{[\s\S]{0,200}?width:\s*248/);
+  const topRow = /bNavRow:[\s\S]*?\}\),/.exec(source)?.[0];
+  assert.ok(topRow, '找不到 bNavRow 样式');
+  assert.match(topRow, /height:\s*32/, '一级导航行高必须 32');
+  const subRow = /bSubRow:[\s\S]*?\}\),/.exec(source)?.[0];
+  assert.ok(subRow, '找不到 bSubRow 样式');
+  assert.match(subRow, /height:\s*28/, '二级导航行高必须 28');
+  assert.match(subRow, /padding:\s*'0 8px 0 32px'/, '二级要缩进到一级标签列，才看得出层级');
+  assert.match(source, /bThInner:\s*\{[\s\S]{0,260}?height:\s*36/);
+  assert.match(source, /bTd:[\s\S]{0,400}?height:\s*36/);
+  // 列宽常量必须是整数，不是随手写的
+  assert.match(source, /const COL_W = 168;/);
+  assert.match(source, /const COL_MIN = 64;/);
+});

@@ -8,7 +8,7 @@
 
 One memory is one discrete claim with an evidence pointer. Not a document. Not a container you keep piling text into.
 
-[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#stack)&nbsp;[![Tests](https://img.shields.io/badge/tests-177%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#known-limits)&nbsp;[![Size](https://img.shields.io/badge/install-122%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#stack)
+[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#stack)&nbsp;[![Tests](https://img.shields.io/badge/tests-205%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#known-limits)&nbsp;[![Size](https://img.shields.io/badge/install-182%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#stack)
 
 [中文](README.zh.md)
 
@@ -198,6 +198,16 @@ A `Memory` section with four tabs:
 - "+ New topic" creates a topic; entries go under an existing one.
 - The status row carries the auto-inject switch.
 
+## The Memory tab in a session
+
+Every session's tab row gains a `Memory` tab after `Trajectory`. It reads `.dsh/memory/*.db` directly and is **read-only**: it writes nothing and changes no entry.
+
+- The left rail lists databases and their tables: `project.db` (project memory), `local.db` (this machine), plus an `Other memory` group when the folder holds more. Only real tables appear; search indexes are left out.
+- The right side shows every column of the selected table. Column widths drag, and a cell shows its full value on hover.
+- 100 rows per page, anchored on rowid: new writes never push the page you are reading, they raise a `n changes` prompt that takes you back to the newest page only when you click it.
+- `Refresh` returns to the first page and re-reads. A table is fetched once per DSH lifetime; after that the refresh button and the change prompt keep it current.
+- Writes made inside the plugin appear at once; writes from other processes arrive through file events, within a few hundred milliseconds.
+
 ## Stack
 
 | Layer | Choice | Why |
@@ -208,7 +218,7 @@ A `Memory` section with four tabs:
 | Runtime | Node ESM, zero compile | edits take effect, no build chain |
 | Process | in-process singleton | no IPC, no subprocess, no orphans |
 
-Install size **122 KB**, of which 110 KB is code.
+Install size **182 KB**, of which 160 KB is code.
 
 ## Where the data lives
 

@@ -169,10 +169,12 @@ test('apply：打开三个库、注册五个工具与 /memory 命令、挂上 we
   const cmd = ctx.__commands.get('memory');
   assert.equal(typeof cmd.handler, 'function');
 
-  // webServer 路由
-  assert.equal(ctx.__routes.length, 1);
+  // webServer 路由：设置页 RPC + 「记忆」tab 的变更流
+  assert.equal(ctx.__routes.length, 2);
   assert.equal(ctx.__routes[0].kind, 'exact');
   assert.equal(ctx.__routes[0].path, '/dsh-memory-go/rpc');
+  assert.equal(ctx.__routes[1].kind, 'exact');
+  assert.equal(ctx.__routes[1].path, '/dsh-memory-go/events');
 
   // 清理全部跑通，库被关掉
   for (const fn of ctx.__cleanups) fn();

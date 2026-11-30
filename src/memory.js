@@ -27,6 +27,7 @@ import { checkLimit, recallScoped } from './recall/query.js';
 import { ageDays, nowIso } from './score/rank.js';
 import { openDb, probeFts5 } from './store/db.js';
 import { exportFacts } from './store/export.js';
+import { dbFileNameOf } from './store/watch.js';
 import {
   clampSummary,
   countByScope,
@@ -119,6 +120,27 @@ export class MemoryService {
     this.projectBound = null;
     /** 持久化的项目选择 { id, path }，由插件从 settings 读入 */
     this.selectedProject = { id: '', path: '' };
+
+    /**
+     * 变更出口：插件挂进来后，「记忆」tab 收到实时事件；未挂时为 null。
+     *
+     * @type {((event: {db: string, table: string, op: string}) => void) | null}
+     */
+    this.changeSink = null;
+  }
+
+  /**
+   * 通知「记忆」tab：某个库的某张表变了。
+   *
+   * @param {'project'|'local'|'global'|'all'} scope
+   * @param {string} table
+   * @param {'insert'|'update'|'delete'} op
+   */
+  notify(scope, table, op) {
+    if (!this.changeSink) return;
+    if (scope === 'global') return;
+    const db = dbFileNameOf(/** @type {any} */ (scope === 'all' ? 'project' : scope));
+    this.changeSink({ db, table, op });
   }
 
   /**
@@ -276,7 +298,10 @@ export class MemoryService {
     const db = this.db(scope);
     if (!db) return { ok: false, code: 'E_NO_DB', message: `scope=${scope} 的库没打开`, hint: '检查设置页状态行' };
     const result = writeRow(db, { ...input, scope }, opts);
-    if (result.ok) this.bumpSessionForWrite();
+    if (result.ok) {
+      this.bumpSessionForWrite();
+      this.notify(/** @type {any} */ (scope), 'fact', 'insert');
+    }
     return result;
   }
 
@@ -337,11 +362,18 @@ export class MemoryService {
 
     // 副作用：hits +1、last_hit_at、feedback 'ignored' 一并写入
     const stamp = nowIso();
+    /** @type {Set<'global'|'project'|'local'>} */
+    const touched = new Set();
     for (const h of hits) {
       const db = this.db(/** @type {any} */ (h.scope));
       if (!db || db.closed) continue;
       db.run(`UPDATE fact SET hits = hits + 1, last_hit_at = ? WHERE id = ?`, stamp, h.id);
       addFeedback(db, h.id, 'ignored', 'recall');
+      touched.add(/** @type {any} */ (h.scope));
+    }
+    for (const scope of touched) {
+      this.notify(scope, 'fact', 'update');
+      this.notify(scope, 'feedback', 'insert');
     }
 
     const out = {
@@ -389,7 +421,11 @@ export class MemoryService {
       const db = this.db(scope);
       if (!db || db.closed) continue;
       const row = db.get(`SELECT id FROM fact WHERE id = ?`, id);
-      if (row) return forgetRow(db, id, reason);
+      if (row) {
+        const out = forgetRow(db, id, reason);
+        if (out.ok) this.notify(scope, 'fact', 'update');
+        return out;
+      }
     }
     return { ok: false, code: 'E_NOT_FOUND', message: `没有 ${id}`, hint: '先用 memory_recall 确认 id' };
   }
@@ -400,7 +436,11 @@ export class MemoryService {
       const db = this.db(scope);
       if (!db || db.closed) continue;
       const row = db.get(`SELECT id FROM fact WHERE id = ?`, id);
-      if (row) return restoreRow(db, id);
+      if (row) {
+        const out = restoreRow(db, id);
+        if (out.ok) this.notify(scope, 'fact', 'update');
+        return out;
+      }
     }
     return { ok: false, message: `没有 ${id}` };
   }
@@ -410,7 +450,10 @@ export class MemoryService {
     for (const scope of /** @type {const} */ (['project', 'global', 'local'])) {
       const db = this.db(scope);
       if (!db || db.closed) continue;
-      if (markVerified(db, id)) return { ok: true, id };
+      if (markVerified(db, id)) {
+        this.notify(scope, 'fact', 'update');
+        return { ok: true, id };
+      }
     }
     return { ok: false, message: `没有 ${id}` };
   }
@@ -421,9 +464,12 @@ export class MemoryService {
    * @param {{label: string, scope?: string}} p
    */
   async snapshot(p) {
-    const db = this.db(/** @type {any} */ (p.scope || 'project')) || this.db('project');
+    const scope = /** @type {any} */ (p.scope || 'project');
+    const db = this.db(scope) || this.db('project');
     if (!db) return { ok: false, message: 'project 库没打开' };
-    return writeSnapshot(db, { ...p, projectRoot: this.projectRoot });
+    const out = writeSnapshot(db, { ...p, projectRoot: this.projectRoot });
+    if (out.ok) this.notify(scope, 'snapshot', 'insert');
+    return out;
   }
 
   /** 最近快照 + 多久以前。 */

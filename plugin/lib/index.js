@@ -13,12 +13,16 @@ import * as personaFiles from '../../src/persona/files.js';
 import { pickWorkspaceProject } from '../../src/paths/resolve.js';
 import { readSelection, writeSelection } from '../../src/paths/selection.js';
 import { CAP, L1_MAX, LAYERS, LIMIT_MAX, RECENT_N } from '../../src/const.js';
+import { BrowseHost, EVENTS_PATH } from './browse.js';
 
 /** RPC 路由前缀；Client 面按同一路径请求。 */
 export const RPC_PATH = '/dsh-memory-go/rpc';
 
 /** 进程级单例的 MemoryService，所有会话共用。 */
 let service = null;
+
+/** 「记忆」tab 的巡检 Host（只读连接 + 变更 SSE）；未就绪时为 null。 */
+let browseHost = null;
 
 /** 插件的 ctx，RPC 需要它去读工作区（不能在 handleRpc 里凭空拿到）。 */
 let pluginCtx = null;
@@ -845,6 +849,19 @@ async function handleRpc(req, res) {
   }
 
   try {
+    // 巡检方法是只读查询，走独立的连接池；其余写方法仍由 rpcDispatch 处理。
+    const method = String(payload?.method ?? '');
+    if (method.startsWith('browse.') && browseHost !== null) {
+      try {
+        const out = await browseHost.rpc(method, payload?.params ?? {});
+        send(out.ok === false ? 400 : 200, { id: payload?.id ?? null, ...out });
+      } catch (err) {
+        log.error('巡检失败：%o', err);
+        send(500, { ok: false, message: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
     const out = await rpcDispatch(payload, service, pluginCtx);
     send(out.status ?? 200, out.body);
   } catch (err) {
@@ -1204,7 +1221,7 @@ export function apply(ctx, config = {}) {
     'dsh-memory-go: compaction rearmed',
   );
 
-  // 设置页 RPC 路由
+  // 设置页 RPC 路由 + 「记忆」tab 的变更流
   ctx.inject(['webServer'], (hostCtx) => {
     hostCtx.effect(
       () =>
@@ -1214,6 +1231,25 @@ export function apply(ctx, config = {}) {
           handler: handleRpc,
         }),
       'dsh-memory-go: rpc route',
+    );
+
+    // 「记忆」tab 的变更流：一条 SSE 长连接，心跳与监视器都按需起。
+    browseHost = new BrowseHost({ svc, logger: ctx.logger ?? null });
+    hostCtx.effect(
+      () =>
+        hostCtx.webServer.register({
+          kind: 'exact',
+          path: EVENTS_PATH,
+          handler: (req, res) => browseHost.handler(req, res),
+        }),
+      'dsh-memory-go: browse events route',
+    );
+    ctx.effect(
+      () => () => {
+        browseHost?.dispose();
+        browseHost = null;
+      },
+      'dsh-memory-go: browse host',
     );
   });
 }

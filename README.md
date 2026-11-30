@@ -8,7 +8,7 @@
 
 一条记忆 = 一条带证据指针的离散断言。不是文档，不是可以一直往里堆东西的容器。
 
-[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#技术栈)&nbsp;[![Tests](https://img.shields.io/badge/tests-177%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#已知限制)&nbsp;[![Size](https://img.shields.io/badge/install-122%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#技术栈)
+[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#技术栈)&nbsp;[![Tests](https://img.shields.io/badge/tests-205%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#已知限制)&nbsp;[![Size](https://img.shields.io/badge/install-182%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#技术栈)
 
 [中文](README.md) · [English](README.en.md)
 
@@ -202,6 +202,16 @@ memory_recall({ query: "判重", layer: "L3" })          // 关键词检索
 - 「+ 新分类」建分类；条目挂在既有分类下。
 - 状态行右侧是「自动注入」开关。
 
+## 会话里的记忆 tab
+
+任意会话的顶部 tab 条，在「轨迹」之后多一个「记忆」。它直接读 `.dsh/memory/*.db`，**只读**：不写库，也不改任何条目。
+
+- 左边是库与表：`project.db`（项目记忆）、`local.db`（本机事实），目录里另有记忆库时归入「其他记忆」。表就是库里的真实表，检索用的虚表不列。
+- 右边是选中表的全部字段：表头按列类型取值，列宽可拖，单元格悬停显示全文。
+- 每页 100 条，翻页按行号锚定：新写入不会把你正在看的这一页顶走，只在顶部提示「N 处变动」，点一下才回到最新一页。
+- 「刷新」回到第一页并重新取数。整张表在一个 DSH 生命周期内只取一次，之后靠刷新或变更提示更新。
+- 插件进程内的写入会即时反映；其它进程写的库，靠文件改动触发，最迟几百毫秒。
+
 ## 技术栈
 
 | 层 | 选型 | 理由 |
@@ -212,7 +222,7 @@ memory_recall({ query: "判重", layer: "L3" })          // 关键词检索
 | 运行时 | Node ESM，零编译 | 改完即生效，无构建链 |
 | 进程 | DSH 进程内单例 | 无 IPC、无子进程、无孤儿 |
 
-安装体积 **122 KB**，其中代码 110 KB。
+安装体积 **182 KB**，其中代码 160 KB。
 
 ## 数据位置
 

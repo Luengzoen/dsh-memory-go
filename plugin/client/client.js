@@ -195,6 +195,21 @@ window.__ModuleLoader__.load({
       restoreOld: '恢复旧的',
       loadFailed: '读取失败',
       retry: '重试',
+
+      // 「记忆」tab（只读巡检）
+      browseTab: '记忆',
+      browseLoading: '读取中…',
+      browseNoDb: '没有库',
+      browseNoData: '没有数据',
+      browseTotal: '共 {n} 条',
+      browseNewer: '{n} 处变动',
+      browseRefresh: '刷新',
+      browsePrev: '上一页',
+      browseNext: '下一页',
+      browseReadonly: '只读',
+      groupProject: '项目记忆',
+      groupLocal: '本机事实',
+      groupOther: '其他记忆',
     };
 
     const en = {
@@ -244,6 +259,21 @@ window.__ModuleLoader__.load({
       restoreOld: 'Restore the old one',
       loadFailed: 'Could not load',
       retry: 'Try again',
+
+      // Memory tab (read-only inspection)
+      browseTab: 'Memory',
+      browseLoading: 'Loading…',
+      browseNoDb: 'No database',
+      browseNoData: 'No rows',
+      browseTotal: '{n} total',
+      browseNewer: '{n} changes',
+      browseRefresh: 'Refresh',
+      browsePrev: 'Previous',
+      browseNext: 'Next',
+      browseReadonly: 'Read-only',
+      groupProject: 'Project memory',
+      groupLocal: 'This machine',
+      groupOther: 'Other memory',
     };
 
     /**
@@ -285,6 +315,22 @@ window.__ModuleLoader__.load({
       // brand-primary 是最高对比的中性色（不是蓝色）：用于选中态与进度条；要蓝色用 link。
       brand: 'var(--dsw-alias-brand-primary)',
       link: 'var(--dsw-alias-link)',
+      /**
+       * 导航选中：蓝色实心块。
+       *
+       * 与 DSH 自己的 ForgeTab 同一配方：92% 的 info 蓝掺一点主文字色压深，
+       * 文字用 foreground 令牌（亮色近白、暗色近黑），两套都过 4.5:1。
+       */
+      selectFill: 'color-mix(in srgb, var(--dsw-alias-button-info-fill) 92%, var(--dsw-alias-label-primary))',
+      onSelect: 'var(--dsw-alias-label-primary-foreground)',
+      /** 导航选中行（一级）的底：比 hover 深一档。 */
+      activeHover: 'var(--dsw-alias-interactive-bg-active)',
+      /**
+       * 滚动条滑块：拿三级文字的色相掺一半透明。直接用 scrollbar-bg 令牌在亮色
+       * 下几乎看不见（neutral-200 on white），掺过之后两套主题都是恰当的灰度。
+       */
+      scrollThumb: 'color-mix(in srgb, var(--dsw-alias-label-tertiary) 45%, transparent)',
+      scrollThumbHover: 'color-mix(in srgb, var(--dsw-alias-label-tertiary) 72%, transparent)',
       /**
        * 主按钮上的文字色：`label-primary-inverted`，随主题翻转（亮色近白、暗色近深灰）。
        * `label-on-color` 两套主题恒为白色，不能用于浅色填充上的文字。
@@ -762,7 +808,379 @@ window.__ModuleLoader__.load({
         fontVariantNumeric: 'tabular-nums',
         wordBreak: 'break-all',
       },
+
+      // ── 记忆巡检（只读）────────────────────────────────────────────────
+      // 左导航 248 定宽、4px 网格；一级行 32、二级行 28；表头吸顶。
+      // 视图外层是 `flex: 1 0 auto; min-height: auto`，所以自己声明
+      // data-conversation-composer-overlay，让宿主给这个视图一条定高轨道
+      // （Chat / 轨迹 / 统计 tab 都是这么做的），内滚动才有稳定的高度。
+      bRoot: {
+        display: 'flex',
+        flex: '1 1 0%',
+        minHeight: 0,
+        minWidth: 0,
+        height: '100%',
+        overflow: 'hidden',
+        boxSizing: 'border-box',
+        color: T.labelPrimary,
+        // 输入框浮在底部，表格别钻到它下面
+        paddingBottom: 'calc(var(--dsh-composer-height, 152px) + 8px)',
+      },
+      bNav: {
+        flex: '0 0 248px',
+        width: 248,
+        minWidth: 0,
+        minHeight: 0,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 2,
+        padding: '12px 8px 12px 8px',
+        borderRight: `1px solid ${T.borderL1}`,
+        overflowY: 'auto',
+        overflowX: 'hidden',
+        boxSizing: 'border-box',
+      },
+      bGroup: { marginBottom: 8 },
+      // 一级导航：中文名，映射到一个库；图标列定宽，标签一行，右侧是展开箭头。
+      // 子项被选中时一级不染色——高亮只属于真正被选中的那一行（图一就是这样）。
+      bNavRow: (hover) => ({
+        display: 'flex',
+        alignItems: 'center',
+        gap: 10,
+        appearance: 'none',
+        border: 0,
+        background: hover ? T.hover : 'transparent',
+        fontFamily: 'inherit',
+        fontSize: F.s13,
+        lineHeight: L.s13,
+        color: T.labelPrimary,
+        padding: '0 8px',
+        height: 32,
+        borderRadius: T.rSm,
+        cursor: 'pointer',
+        textAlign: 'left',
+        width: '100%',
+        minWidth: 0,
+        boxSizing: 'border-box',
+        transition: `background 140ms ${EASE}`,
+        marginBottom: 2,
+      }),
+      bNavIcon: {
+        flex: '0 0 16px',
+        width: 16,
+        height: 16,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        color: 'inherit',
+        opacity: 0.85,
+      },
+      // 二级导航：缩进对齐一级的标签列。选中 = 蓝色实心块（图一那种），
+      // 不是中性色——中性填充在暗色下和 hover 分不开。
+      bSubRow: (active, hover) => ({
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        appearance: 'none',
+        border: 0,
+        background: active ? T.selectFill : hover ? T.hover : 'transparent',
+        fontFamily: 'inherit',
+        fontSize: F.xs12,
+        lineHeight: L.xs12,
+        color: active ? T.onSelect : T.labelSecondary,
+        padding: '0 8px 0 32px',
+        height: 28,
+        borderRadius: T.rSm,
+        cursor: 'pointer',
+        textAlign: 'left',
+        width: '100%',
+        minWidth: 0,
+        boxSizing: 'border-box',
+        transition: `background 140ms ${EASE}, color 140ms ${EASE}`,
+      }),
+      bNavName: {
+        flex: '1 1 auto',
+        minWidth: 0,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      },
+      bNavCount: {
+        flex: '0 0 auto',
+        fontSize: F.xxs11,
+        lineHeight: L.xxs11,
+        color: 'inherit',
+        opacity: 0.7,
+        fontVariantNumeric: 'tabular-nums',
+      },
+
+      bMain: {
+        flex: '1 1 auto',
+        minWidth: 0,
+        minHeight: 0,
+        display: 'flex',
+        flexDirection: 'column',
+        padding: '16px 20px 16px',
+        boxSizing: 'border-box',
+        position: 'relative',
+      },
+      bHead: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 12,
+        minHeight: 28,
+        marginBottom: 12,
+        flexWrap: 'wrap',
+        rowGap: 8,
+      },
+      bTitle: {
+        fontSize: F.s13,
+        lineHeight: L.s13,
+        color: T.labelPrimary,
+        marginRight: 4,
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        maxWidth: 240,
+      },
+      bMeta: {
+        fontSize: F.xxs11,
+        lineHeight: L.xxs11,
+        color: T.labelTertiary,
+        fontVariantNumeric: 'tabular-nums',
+        whiteSpace: 'nowrap',
+        flex: '0 1 auto',
+        minWidth: 0,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+      },
+      // 动作组整体右推，但窄到放不下时自己换到下一行，内部不拆。
+      bHeadActions: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        marginLeft: 'auto',
+        flex: '0 0 auto',
+        flexWrap: 'nowrap',
+      },
+      bLive: (on) => ({
+        width: 6,
+        height: 6,
+        borderRadius: 6,
+        flex: '0 0 auto',
+        background: on ? T.success : T.labelDimmed,
+        transition: `background 160ms ${EASE}`,
+      }),
+      bGhostBtn: {
+        appearance: 'none',
+        border: `1px solid ${T.borderL2}`,
+        background: 'transparent',
+        color: T.labelSecondary,
+        fontSize: F.xxs11,
+        lineHeight: L.xxs11,
+        fontFamily: 'inherit',
+        padding: '4px 10px',
+        borderRadius: T.rSm,
+        cursor: 'pointer',
+        whiteSpace: 'nowrap',
+        transition: `background 140ms ${EASE}, color 140ms ${EASE}, border-color 140ms ${EASE}`,
+      },
+      bCapsule: {
+        appearance: 'none',
+        border: `1px solid ${T.borderL2}`,
+        background: T.bgOverlay,
+        color: T.labelPrimary,
+        fontSize: F.xxs11,
+        lineHeight: L.xxs11,
+        fontFamily: 'inherit',
+        padding: '3px 10px',
+        borderRadius: 12,
+        cursor: 'pointer',
+        whiteSpace: 'nowrap',
+        transition: `background 140ms ${EASE}`,
+      },
+
+      // 表格容器：自己就是滚动口，两轴内滚，表头吸顶。
+      // 圆角与边框落在容器上，表格本身不带框，滚到底也不会出现断角。
+      bTableWrap: {
+        flex: '1 1 auto',
+        minHeight: 0,
+        minWidth: 0,
+        overflow: 'auto',
+        border: `1px solid ${T.borderL1}`,
+        borderRadius: T.rMd,
+        background: T.bgLayer1,
+        position: 'relative',
+        overscrollBehavior: 'contain',
+      },
+      bTable: {
+        borderCollapse: 'separate',
+        borderSpacing: 0,
+        tableLayout: 'fixed',
+        fontSize: F.xs12,
+        lineHeight: L.xs12,
+        color: T.labelPrimary,
+      },
+      // 表头：深一层的底色 + 一条分隔线，吸在容器顶部。
+      bTh: {
+        position: 'sticky',
+        top: 0,
+        zIndex: 1,
+        background: T.bgLayer2,
+        borderBottom: `1px solid ${T.borderL2}`,
+        padding: 0,
+        textAlign: 'left',
+        fontWeight: 500,
+        color: T.labelTertiary,
+        userSelect: 'none',
+      },
+      bThInner: {
+        padding: '0 12px',
+        height: 36,
+        display: 'flex',
+        alignItems: 'center',
+        gap: 6,
+        minWidth: 0,
+      },
+      bThName: {
+        flex: '1 1 auto',
+        minWidth: 0,
+        overflow: 'hidden',
+        textOverflow: 'ellipsis',
+        whiteSpace: 'nowrap',
+      },
+      bHandle: {
+        position: 'absolute',
+        top: 0,
+        right: -4,
+        width: 9,
+        height: '100%',
+        cursor: 'col-resize',
+        zIndex: 2,
+      },
+      // 单元格：行高 36，首列左内边距对齐表头；右侧留一点给截断的省略号。
+      bTd: (hover) => ({
+        padding: '0 12px',
+        height: 36,
+        borderBottom: `1px solid ${T.borderL1}`,
+        color: T.labelSecondary,
+        overflow: 'hidden',
+        whiteSpace: 'nowrap',
+        textOverflow: 'ellipsis',
+        fontVariantNumeric: 'tabular-nums',
+        background: hover ? T.hover : 'transparent',
+        transition: `background 120ms ${EASE}`,
+      }),
+      bTdMuted: (hover) => ({
+        padding: '0 12px',
+        height: 36,
+        borderBottom: `1px solid ${T.borderL1}`,
+        color: T.caption,
+        overflow: 'hidden',
+        whiteSpace: 'nowrap',
+        textOverflow: 'ellipsis',
+        fontVariantNumeric: 'tabular-nums',
+        background: hover ? T.hover : 'transparent',
+        transition: `background 120ms ${EASE}`,
+      }),
+      // 行 hover 只亮背景，不换字色，扫读时字不闪。
+
+      bFoot: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 12,
+        minHeight: 36,
+        marginTop: 12,
+        flex: '0 0 auto',
+        fontSize: F.xxs11,
+        lineHeight: L.xxs11,
+        color: T.labelTertiary,
+      },
+      bFootText: { fontVariantNumeric: 'tabular-nums' },
+      bPager: { display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto', flex: '0 0 auto' },
+      bEmpty: {
+        flex: '1 1 auto',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        fontSize: F.xs12,
+        lineHeight: L.xs12,
+        color: T.labelTertiary,
+        border: `1px solid ${T.borderL1}`,
+        borderRadius: T.rMd,
+        minHeight: 120,
+      },
     };
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // 滚动条样式：`::-webkit-scrollbar` 只能写在样式表里，内联 style 表达不了。
+    // 注入一个带 data-plugin 属性的 <style>，插件卸载时按属性摘掉。
+    // 颜色仍只经令牌，亮暗两套跟着主题走。
+    // ──────────────────────────────────────────────────────────────────────────
+    const SCROLLBAR_CLASS = 'dsh-memory-scroll';
+
+    /**
+     * 滚动条样式表：10px 轨道里 4px 的胶囊滑块，无箭头、无轨道底色，
+     * hover / 拖动才加深。颜色取主题自己的 scrollbar 令牌，亮暗两套天然对齐。
+     */
+    const SCROLLBAR_CSS = `
+.${SCROLLBAR_CLASS}::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.${SCROLLBAR_CLASS}::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.${SCROLLBAR_CLASS}::-webkit-scrollbar-track {
+  background-color: transparent;
+}
+.${SCROLLBAR_CLASS}::-webkit-scrollbar-thumb {
+  background-color: ${T.scrollThumb};
+  border-radius: 8px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+  min-height: 32px;
+}
+.${SCROLLBAR_CLASS}::-webkit-scrollbar-thumb:hover {
+  background-color: ${T.scrollThumbHover};
+}
+.${SCROLLBAR_CLASS}::-webkit-scrollbar-thumb:active {
+  background-color: ${T.scrollThumbHover};
+}
+.${SCROLLBAR_CLASS}::-webkit-scrollbar-corner {
+  background-color: transparent;
+}
+`;
+
+    /**
+     * 注入滚动条样式；返回摘除函数。
+     *
+     * @param {Document|undefined} doc
+     * @returns {() => void}
+     */
+    function installScrollbarStyle(doc) {
+      if (!doc || typeof doc.createElement !== 'function' || !doc.head) return () => {};
+      let el;
+      try {
+        el = doc.createElement('style');
+        el.setAttribute('data-plugin', 'dsh-memory-go');
+        el.setAttribute('data-scrollbar', 'browse');
+        el.textContent = SCROLLBAR_CSS;
+        doc.head.appendChild(el);
+      } catch {
+        // 环境里的 document 不完整：滚动条退回原生样式，功能不受影响
+        return () => {};
+      }
+      return () => {
+        try {
+          el.remove();
+        } catch {
+          // 已经随文档卸载
+        }
+      };
+    }
 
     /**
      * 行内「忘掉」按钮：常驻但轻，hover 才浮出表面色。
@@ -1714,6 +2132,780 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // ──────────────────────────────────────────────────────────────────────────
+    // 记忆巡检：左导航（库 → 表）+ 只读表格 + 锚点分页 + 变更胶囊
+    //
+    // 缓存放在模块作用域：conversation.view 切走时组件会卸载，状态不能放组件里。
+    // 语义按需求：一张表在整个插件生命周期内只在首次点开时取一次；其余时刻
+    // 靠分页区的刷新按钮，或变更事件触发的「同锚点静默重取」（窗口不动）。
+    // ──────────────────────────────────────────────────────────────────────────
+
+    /** 变更流端点（SSE）。 */
+    const EVENTS = '/dsh-memory-go/events';
+
+    /** 列宽缺省值：够放一个 id，不够放 claim，拖一下就合适。 */
+    const COL_W = 168;
+    const COL_MIN = 64;
+    const COL_MAX = 720;
+
+    /** 窄列：整型、短枚举、时间戳之类；宽列：正文。 */
+    const COL_NARROW = 104;
+    const COL_WIDE = 280;
+    const COL_LABEL = 200;
+    const COL_ID = 144;
+    const COL_TINY = 88;
+    const COL_TIME = 168;
+    /** 记忆 id 形如 m-79371e93，比泛型窄列宽一点才不截断。 */
+    const ID_NAME = /^(id|fact_id|parent_id|supersedes)$/;
+    const TINY_NAME = /^(rowid|pk|stale|used|hits|confidence|n)$/;
+    const TIME_NAME = /(^at$|_at$|created_at|verified_at|last_hit_at)/;
+    const LABEL_NAME = /^(subject|label|note|op|table|db)$/;
+    const NARROW_NAME = /^(scope|kind|status|layer|signal)$/;
+    const WIDE_NAME = /(claim|evidence|summary|body|sql|text|tree_hash|head_sha|hint|message)$/;
+
+    /**
+     * 按列名与类型猜一个初始列宽，别让 18 列一律等宽摊成三千像素。
+     *
+     * @param {string} name
+     * @param {string} type
+     * @returns {number}
+     */
+    function defaultWidth(name, type) {
+      const n = String(name).toLowerCase();
+      if (TINY_NAME.test(n)) return COL_TINY;
+      if (ID_NAME.test(n)) return COL_ID;
+      if (TIME_NAME.test(n)) return COL_TIME;
+      if (LABEL_NAME.test(n)) return COL_LABEL;
+      if (NARROW_NAME.test(n)) return COL_NARROW;
+      if (WIDE_NAME.test(n)) return COL_WIDE;
+      if (/int|real|num/i.test(String(type))) return COL_TINY;
+      return COL_W;
+    }
+
+    const browseCache = {
+      /** 上一次见到的库目录；换项目时整份缓存作废。 */
+      dir: '',
+      /** {ok, groups:[{key, files:[{key,name}]}]} */
+      files: null,
+      /** db 键 → [{name, rows}] */
+      tables: new Map(),
+      /** `${db}::${table}` → { data, stack:[anchor...], depth } */
+      pages: new Map(),
+      /** `${db}::${table}` → number[] 列宽 */
+      widths: new Map(),
+      /** 正在取表清单的库，防连点重复请求 */
+      fetching: new Set(),
+    };
+
+    /** 作废整份巡检缓存（换项目时用）。 */
+    function resetBrowseCache() {
+      browseCache.files = null;
+      browseCache.tables.clear();
+      browseCache.pages.clear();
+      browseCache.widths.clear();
+      browseCache.fetching.clear();
+    }
+
+    /**
+     * 空的巡检数据源。
+     *
+     * @param {string} key
+     * @returns {{data: any, stack: (number|null)[], depth: number}}
+     */
+    function pageSlot(key) {
+      let slot = browseCache.pages.get(key);
+      if (!slot) {
+        slot = { data: null, stack: [null], depth: 0 };
+        browseCache.pages.set(key, slot);
+      }
+      return slot;
+    }
+
+    /**
+     * 单元格文本：NULL 走单独的颜色，空串保持空。
+     *
+     * @param {{v: string|null, t: boolean}|undefined} cellValue
+     * @returns {{text: string, isNull: boolean}}
+     */
+    function cellText(cellValue) {
+      if (!cellValue || cellValue.v === null) return { text: 'NULL', isNull: true };
+      return { text: cellValue.v, isNull: false };
+    }
+
+    /**
+     * 一条 SSE 订阅：挂着这个 tab 时连，切走就断。
+     *
+     * @param {{onEvent: (event: any) => void, onState?: (open: boolean) => void}} p
+     * @returns {() => void}
+     */
+    function subscribeChanges({ onEvent, onState }) {
+      if (typeof EventSource === 'undefined') {
+        if (onState) onState(false);
+        return () => {};
+      }
+      let source;
+      try {
+        source = new EventSource(EVENTS);
+      } catch {
+        if (onState) onState(false);
+        return () => {};
+      }
+      const change = (e) => {
+        try {
+          onEvent(JSON.parse(e.data));
+        } catch {
+          // 坏帧忽略
+        }
+      };
+      const open = () => onState && onState(true);
+      const shut = () => onState && onState(false);
+      source.addEventListener('open', open);
+      source.addEventListener('change', change);
+      source.addEventListener('error', shut);
+      return () => {
+        source.removeEventListener('open', open);
+        source.removeEventListener('change', change);
+        source.removeEventListener('error', shut);
+        source.close();
+      };
+    }
+
+    /**
+     * 列宽拖拽手柄：pointer 事件 + 指针捕获，拖动时列实时跟手。
+     *
+     * @param {{width: number, onWidth: (w: number) => void}} p
+     */
+    function ColHandle({ width, onWidth }) {
+      const [hover, setHover] = React.useState(false);
+      const drag = React.useRef({ active: false, x: 0, w: 0 });
+      return h('span', {
+        role: 'separator',
+        'aria-orientation': 'vertical',
+        'aria-label': 'resize',
+        style: {
+          ...S.bHandle,
+          background: drag.current.active || hover ? T.borderL3 : 'transparent',
+        },
+        onPointerEnter: () => setHover(true),
+        onPointerLeave: () => setHover(false),
+        onPointerDown: (e) => {
+          e.preventDefault();
+          drag.current = { active: true, x: e.clientX, w: width };
+          setHover(true);
+          if (e.currentTarget.setPointerCapture) e.currentTarget.setPointerCapture(e.pointerId);
+        },
+        onPointerMove: (e) => {
+          const state = drag.current;
+          if (!state.active) return;
+          const next = Math.max(COL_MIN, Math.min(COL_MAX, state.w + (e.clientX - state.x)));
+          onWidth(next);
+        },
+        onPointerUp: (e) => {
+          drag.current.active = false;
+          setHover(false);
+          if (e.currentTarget.releasePointerCapture) e.currentTarget.releasePointerCapture(e.pointerId);
+        },
+        onPointerCancel: () => {
+          drag.current.active = false;
+          setHover(false);
+        },
+      });
+    }
+
+    /**
+     * 记忆巡检：整个 tab。
+     *
+     * @param {{t?: Function}} props
+     */
+    function BrowseTab(props) {
+      const t = props.t ?? ((k) => zh[k] ?? k);
+      const [files, setFiles] = React.useState(browseCache.files);
+      const [error, setError] = React.useState('');
+      const [openDbs, setOpenDbs] = React.useState(() => new Set());
+      const [sel, setSel] = React.useState(() => ({ db: '', table: '' }));
+      /** 当前表的页状态镜像（真身在 browseCache.pages） */
+      const [page, setPage] = React.useState(null);
+      const [loading, setLoading] = React.useState(false);
+      const [pending, setPending] = React.useState(0);
+      const [live, setLive] = React.useState(false);
+      const [widths, setWidths] = React.useState([]);
+      // 表清单是缓存里的 Map，取完要有个东西把组件叫醒
+      const [, setTablesTick] = React.useState(0);
+      const forceTables = () => setTablesTick((n) => n + 1);
+      const selRef = React.useRef(sel);
+      selRef.current = sel;
+      const pendingTimer = React.useRef(null);
+
+      const keyOf = (db, table) => `${db}::${table}`;
+
+      /** 首次进入：只拉库清单，一行数据都不预取。 */
+      React.useEffect(() => {
+        let alive = true;
+        (async () => {
+          try {
+            const out = await rpc('browse.databases');
+            if (!alive) return;
+            if (!out.ok) {
+              setError(out.message || t('loadFailed'));
+              return;
+            }
+            if (browseCache.dir !== '' && browseCache.dir !== out.dir) resetBrowseCache();
+            browseCache.dir = out.dir;
+            browseCache.files = out;
+            setFiles(out);
+            // 只有一个库时默认展开，少点一次
+            const groups = out.groups ?? [];
+            if (groups.length === 1 && groups[0].files.length === 1) {
+              setOpenDbs(new Set([groups[0].files[0].key]));
+            }
+          } catch (err) {
+            if (alive) setError(err instanceof Error ? err.message : String(err));
+          }
+        })();
+        return () => {
+          alive = false;
+        };
+      }, []);
+
+      /** 展开某个库：表清单每库只取一次。 */
+      const toggleDb = React.useCallback(
+        async (db) => {
+          const next = new Set(openDbs);
+          if (next.has(db)) {
+            next.delete(db);
+            setOpenDbs(next);
+            return;
+          }
+          next.add(db);
+          setOpenDbs(next);
+          if (!browseCache.tables.has(db) && !browseCache.fetching.has(db)) {
+            browseCache.fetching.add(db);
+            forceTables();
+            try {
+              const out = await rpc('browse.tables', { db });
+              if (out.ok) browseCache.tables.set(db, out.tables ?? []);
+              else setError(out.message || t('loadFailed'));
+            } catch (err) {
+              setError(err instanceof Error ? err.message : String(err));
+            } finally {
+              browseCache.fetching.delete(db);
+            }
+            forceTables();
+          }
+        },
+        [openDbs, t],
+      );
+
+      /** 取一页：anchor=null 是最新一页；offset 只给 WITHOUT ROWID 的表兜底。 */
+      const fetchPage = React.useCallback(
+        async (db, table, anchor, opts = {}) => {
+          const key = keyOf(db, table);
+          const slot = pageSlot(key);
+          const silent = opts.silent === true;
+          if (!silent) setLoading(true);
+          try {
+            const out = await rpc('browse.page', {
+              db,
+              table,
+              anchor,
+              limit: 100,
+              offset: opts.offset ?? 0,
+            });
+            if (!out.ok) {
+              if (!silent) setError(out.message || t('loadFailed'));
+              return;
+            }
+            slot.data = out;
+            // 迟到的响应不许画到别的表上：只有当前选中的仍是这张表才落画面
+            const stillMine = selRef.current.db === db && selRef.current.table === table;
+            if (!silent && stillMine) {
+              setError('');
+              setPending(0);
+            }
+            if (!stillMine) return;
+            setPage({ ...out });
+            const w = browseCache.widths.get(key);
+            if (!w) {
+              const base = [
+                ...(out.rowidColumn ? [COL_NARROW] : []),
+                ...out.columns.map((c) => defaultWidth(c.name, c.type)),
+              ];
+              browseCache.widths.set(key, base);
+              setWidths(base);
+            } else {
+              setWidths(w);
+            }
+          } catch (err) {
+            if (!silent) setError(err instanceof Error ? err.message : String(err));
+          } finally {
+            if (!silent) setLoading(false);
+          }
+        },
+        [t],
+      );
+
+      /** 选中一张表：首次取数，其余时刻用缓存。 */
+      const selectTable = React.useCallback(
+        (db, table) => {
+          setSel({ db, table });
+          const key = keyOf(db, table);
+          const slot = pageSlot(key);
+          if (slot.data) {
+            setPage({ ...slot.data });
+            setWidths(browseCache.widths.get(key) ?? []);
+            setError('');
+            setPending(0);
+            return;
+          }
+          slot.stack = [null];
+          slot.depth = 0;
+          setWidths([]);
+          void fetchPage(db, table, null);
+        },
+        [fetchPage],
+      );
+
+      const onNext = () => {
+        const { db, table } = selRef.current;
+        if (!db || !table || !page || !page.hasOlder) return;
+        const slot = pageSlot(keyOf(db, table));
+        if (page.mode === 'offset') {
+          slot.depth += 1;
+          void fetchPage(db, table, null, { offset: slot.depth * 100 });
+          return;
+        }
+        if (page.nextAnchor === null) return;
+        slot.stack = [...slot.stack, page.nextAnchor];
+        slot.depth = slot.stack.length - 1;
+        void fetchPage(db, table, page.nextAnchor);
+      };
+
+      const onPrev = () => {
+        const { db, table } = selRef.current;
+        if (!db || !table) return;
+        const slot = pageSlot(keyOf(db, table));
+        if (page && page.mode === 'offset') {
+          if (slot.depth <= 0) return;
+          slot.depth -= 1;
+          void fetchPage(db, table, null, { offset: slot.depth * 100 });
+          return;
+        }
+        if (slot.stack.length <= 1) return;
+        slot.stack = slot.stack.slice(0, -1);
+        slot.depth = slot.stack.length - 1;
+        void fetchPage(db, table, slot.stack[slot.stack.length - 1]);
+      };
+
+      /** 刷新：回第一页并重取。 */
+      const onRefresh = () => {
+        const { db, table } = selRef.current;
+        if (!db || !table) return;
+        const slot = pageSlot(keyOf(db, table));
+        slot.stack = [null];
+        slot.depth = 0;
+        void fetchPage(db, table, null);
+      };
+
+      const setColWidth = (index, width) => {
+        const { db, table } = selRef.current;
+        if (!db || !table) return;
+        const key = keyOf(db, table);
+        const next = widths.slice();
+        next[index] = width;
+        browseCache.widths.set(key, next);
+        setWidths(next);
+      };
+
+      /** 变更流：同锚点静默重取（窗口不动），新行进胶囊计数。 */
+      React.useEffect(() => {
+        const stop = subscribeChanges({
+          onState: setLive,
+          onEvent: (event) => {
+            const { db, table } = selRef.current;
+            if (!db || !table) return;
+            if (event.db && event.db !== db) return;
+            const hit = !event.table || event.table === table || event.table === '';
+            if (!hit) return;
+            if (event.op === 'insert' || event.op === 'delete') {
+              setPending((n) => n + 1);
+              return;
+            }
+            // update / external：用窗口顶行做锚点重取，行位置一格不动
+            if (pendingTimer.current) return;
+            pendingTimer.current = setTimeout(() => {
+              pendingTimer.current = null;
+              const slot = pageSlot(keyOf(db, table));
+              const top = slot.data?.topAnchor;
+              void fetchPage(db, table, top ?? slot.stack[slot.stack.length - 1], { silent: true });
+            }, 300);
+          },
+        });
+        return () => {
+          if (pendingTimer.current) {
+            clearTimeout(pendingTimer.current);
+            pendingTimer.current = null;
+          }
+          stop();
+        };
+      }, [fetchPage]);
+
+      const groups = files?.groups ?? [];
+      const columns = page?.columns ?? [];
+      const rowidColumn = page?.rowidColumn === true;
+      const totalCols = columns.length + (rowidColumn ? 1 : 0);
+      const shown = page?.rows?.length ?? 0;
+      const depth = page && sel.db && sel.table ? (pageSlot(keyOf(sel.db, sel.table)).depth ?? 0) : 0;
+      const firstRow = page && shown > 0 ? depth * 100 + 1 : 0;
+      const lastRow = page ? depth * 100 + shown : 0;
+      const canPrev = page?.mode === 'offset' ? (page?.offset ?? 0) > 0 : depth > 0;
+      const liveOn = live && !!sel.table;
+      const tableWidth = widths.reduce((a, b) => a + b, 0);
+
+      return h(
+        'div',
+        { style: S.bRoot, 'data-conversation-composer-overlay': '' },
+        // 左导航：一级是中文名（映射到库），二级是表名
+        h(
+          'div',
+          { style: S.bNav, className: SCROLLBAR_CLASS },
+          ...groups.map((group) => {
+            const open = group.files.some((file) => openDbs.has(file.key));
+            return h(
+              'div',
+              { key: group.key, style: S.bGroup },
+              h(NavRow, {
+                open,
+                count: navCount(group, browseCache.tables),
+                label: groupLabel(t, group.key),
+                kind: group.key,
+                onToggle: () => {
+                  // 一组只有一个库时点一下就是展开/收起那个库
+                  const target = group.files[0];
+                  if (target) void toggleDb(target.key);
+                },
+              }),
+              open
+                ? group.files.flatMap((file) => {
+                    const tables = browseCache.tables.get(file.key) ?? [];
+                    if (tables.length === 0) {
+                      return [h('div', { key: `${file.key}-empty`, style: { ...S.bNavCount, padding: '0 8px 0 32px', opacity: 1 } }, t('browseNoData'))];
+                    }
+                    return tables.map((tb) =>
+                      h(SubNavRow, {
+                        key: `${file.key}:${tb.name}`,
+                        active: sel.db === file.key && sel.table === tb.name,
+                        label: tb.name,
+                        count: tb.rows >= 0 ? String(tb.rows) : '—',
+                        onSelect: () => selectTable(file.key, tb.name),
+                      }),
+                    );
+                  })
+                : null,
+            );
+          }),
+        ),
+        // 右侧表格
+        h(
+          'div',
+          { style: S.bMain },
+          h(
+            'div',
+            { style: S.bHead },
+            h('span', { style: S.bTitle }, sel.table || t('browseTab')),
+            sel.table
+              ? h('span', { style: S.bMeta }, format(t('browseTotal'), { n: page?.total ?? 0 }))
+              : null,
+            h(
+              'span',
+              { style: S.bHeadActions },
+              pending > 0 && sel.table
+                ? h(
+                    'button',
+                    { type: 'button', style: S.bCapsule, onClick: onRefresh, title: t('browseRefresh') },
+                    format(t('browseNewer'), { n: pending }),
+                  )
+                : null,
+              h('span', { style: S.bLive(liveOn), 'aria-hidden': true }),
+              h('span', { style: S.bMeta }, t('browseReadonly')),
+              sel.table
+                ? h('button', { type: 'button', style: S.bGhostBtn, onClick: onRefresh }, t('browseRefresh'))
+                : null,
+            ),
+          ),
+          !sel.table
+            ? h('div', { style: S.bEmpty }, error || t('browseNoDb'))
+            : loading
+              ? h('div', { style: S.bEmpty }, t('browseLoading'))
+              : shown === 0
+                ? h('div', { style: S.bEmpty }, t('browseNoData'))
+                : h(
+                    'div',
+                    { style: S.bTableWrap, className: SCROLLBAR_CLASS },
+                    h(
+                      'table',
+                      { style: { ...S.bTable, width: Math.max(tableWidth, 480) } },
+                      h(
+                        'colgroup',
+                        null,
+                        ...Array.from({ length: totalCols }, (_, i) =>
+                          h('col', { key: i, style: { width: widths[i] ?? COL_W } }),
+                        ),
+                      ),
+                      h(
+                        'thead',
+                        null,
+                        h(
+                          'tr',
+                          null,
+                          ...Array.from({ length: totalCols }, (_, i) => {
+                            const col = rowidColumn && i === 0 ? { name: 'rowid' } : columns[rowidColumn ? i - 1 : i];
+                            const name = String(col?.name ?? '');
+                            return h(
+                              'th',
+                              { key: i, style: S.bTh },
+                              h(
+                                'div',
+                                { style: { ...S.bThInner, position: 'relative' } },
+                                h('span', { style: S.bThName, title: name }, name),
+                                h(ColHandle, { width: widths[i] ?? COL_W, onWidth: (w) => setColWidth(i, w) }),
+                              ),
+                            );
+                          }),
+                        ),
+                      ),
+                      h(
+                        'tbody',
+                        null,
+                        ...(page?.rows ?? []).map((row, r) =>
+                          h(TableRow, {
+                            key: r,
+                            row,
+                            totalCols,
+                            index: r,
+                          }),
+                        ),
+                      ),
+                    ),
+                  ),
+          sel.table && shown > 0
+            ? h(
+                'div',
+                { style: S.bFoot },
+                h(
+                  'span',
+                  { style: S.bFootText },
+                  page?.mode === 'offset'
+                    ? `${(page?.offset ?? 0) + 1}–${(page?.offset ?? 0) + shown} / ${page?.total ?? 0}`
+                    : depth === 0
+                      ? format(t('browseTotal'), { n: page?.total ?? 0 })
+                      : `${firstRow}–${lastRow} / ${page?.total ?? 0}`,
+                ),
+                h(
+                  'span',
+                  { style: S.bPager },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      style: { ...S.bGhostBtn, opacity: canPrev ? 1 : 0.4 },
+                      disabled: !canPrev,
+                      onClick: onPrev,
+                    },
+                    t('browsePrev'),
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      style: { ...S.bGhostBtn, opacity: page?.hasOlder ? 1 : 0.4 },
+                      disabled: !page?.hasOlder,
+                      onClick: onNext,
+                    },
+                    t('browseNext'),
+                  ),
+                ),
+              )
+            : null,
+        ),
+      );
+    }
+
+    /**
+     * 一行数据：hover 只换背景，整行一起亮。
+     *
+     * @param {{row: {v: string|null, t: boolean}[], totalCols: number, index: number}} p
+     */
+    function TableRow({ row, totalCols }) {
+      const [hover, setHover] = React.useState(false);
+      return h(
+        'tr',
+        {
+          onPointerEnter: () => setHover(true),
+          onPointerLeave: () => setHover(false),
+        },
+        ...Array.from({ length: totalCols }, (_, i) => {
+          const { text, isNull } = cellText(row[i]);
+          return h(
+            'td',
+            {
+              key: i,
+              style: isNull ? S.bTdMuted(hover) : S.bTd(hover),
+              title: isNull ? '' : text,
+            },
+            text,
+          );
+        }),
+      );
+    }
+
+    /**
+     * 一级导航行：图标 + 中文名 + 计数 + 展开箭头，hover 与选中各有底色。
+     *
+     * @param {{active: boolean, open: boolean, count: string, label: string,
+     *          kind: string, onToggle: () => void}} p
+     */
+    function NavRow({ open, count, label, kind, onToggle }) {
+      const [hover, setHover] = React.useState(false);
+      return h(
+        'button',
+        {
+          type: 'button',
+          style: S.bNavRow(hover),
+          'aria-expanded': open,
+          onPointerEnter: () => setHover(true),
+          onPointerLeave: () => setHover(false),
+          onClick: onToggle,
+        },
+        h('span', { style: S.bNavIcon }, h(NavGlyph, { kind })),
+        h('span', { style: S.bNavName }, label),
+        count ? h('span', { style: S.bNavCount }, count) : null,
+        h('span', { style: { ...S.bNavIcon, opacity: 0.6 } }, h(Caret, { open })),
+      );
+    }
+
+    /**
+     * 二级导航行：表名 + 行数。选中是蓝色实心块。
+     *
+     * @param {{active: boolean, label: string, count: string, onSelect: () => void}} p
+     */
+    function SubNavRow({ active, label, count, onSelect }) {
+      const [hover, setHover] = React.useState(false);
+      return h(
+        'button',
+        {
+          type: 'button',
+          style: S.bSubRow(active, hover),
+          onPointerEnter: () => setHover(true),
+          onPointerLeave: () => setHover(false),
+          onClick: onSelect,
+        },
+        h('span', { style: S.bNavName }, label),
+        h('span', { style: S.bNavCount }, count),
+      );
+    }
+
+    /**
+     * 一级导航的中文名。库文件本身不出现——导航上只讲人话。
+     *
+     * @param {Function} t
+     * @param {string} key project / local / other
+     * @returns {string}
+     */
+    function groupLabel(t, key) {
+      if (key === 'project') return t('groupProject');
+      if (key === 'local') return t('groupLocal');
+      return t('groupOther');
+    }
+
+    /**
+     * 一级导航右侧的计数：该组下所有表的行数之和；没展开过就留空。
+     *
+     * @param {{files: {key: string}[]}} group
+     * @param {Map<string, {name: string, rows: number}[]>} cache
+     * @returns {string}
+     */
+    function navCount(group, cache) {
+      let total = 0;
+      let known = 0;
+      for (const file of group.files) {
+        const tables = cache.get(file.key);
+        if (!tables) continue;
+        known += 1;
+        for (const tb of tables) if (tb.rows > 0) total += tb.rows;
+      }
+      return known === 0 ? '' : String(total);
+    }
+
+    /**
+     * 一级导航的图标：16px 线性，一种一个，不加颜色。
+     *
+     * @param {{kind: string}} p
+     */
+    function NavGlyph({ kind }) {
+      const common = {
+        viewBox: '0 0 16 16',
+        width: 16,
+        height: 16,
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.4,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+      };
+      if (kind === 'local') {
+        // 本机：一块屏幕
+        return h(
+          'svg',
+          common,
+          h('rect', { x: 2, y: 3, width: 12, height: 8.5, rx: 1.5 }),
+          h('path', { d: 'M5.5 13.5h5' }),
+        );
+      }
+      if (kind === 'other') {
+        // 其他：一叠库
+        return h(
+          'svg',
+          common,
+          h('path', { d: 'M2.5 5.5h11v7a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z' }),
+          h('path', { d: 'M4.5 5.5V3.6a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v1.9' }),
+        );
+      }
+      // 项目记忆：三层树，正好对应 L1/L2/L3
+      return h(
+        'svg',
+        common,
+        h('path', { d: 'M8 2.5v3' }),
+        h('path', { d: 'M3.5 5.5h9' }),
+        h('path', { d: 'M3.5 5.5v2M8 5.5v2M12.5 5.5v2' }),
+        h('circle', { cx: 3.5, cy: 9, r: 1.2 }),
+        h('circle', { cx: 8, cy: 9, r: 1.2 }),
+        h('circle', { cx: 12.5, cy: 9, r: 1.2 }),
+      );
+    }
+    /**
+     * 折叠箭头：一个 8px 的三角，选中态跟文字色走。
+     *
+     * @param {{open: boolean}} p
+     */
+    function Caret({ open }) {
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 8 8',
+          width: 8,
+          height: 8,
+          'aria-hidden': true,
+          style: {
+            flex: '0 0 auto',
+            transform: open ? 'rotate(90deg)' : 'none',
+            transition: `transform 140ms ${EASE}`,
+          },
+        },
+        h('path', { d: 'M2 1l4 3-4 3z', fill: 'currentColor' }),
+      );
+    }
+
     /**
      * @param {any} ctx
      */
@@ -1749,6 +2941,33 @@ window.__ModuleLoader__.load({
           );
         } catch {
           // 可选插槽：不存在时忽略
+        }
+      }
+
+      // 会话顶部的「记忆」tab：order 20 落在轨迹（10）之后、「更多」（无 order）之前。
+      // list slot 的 register 返回 disposer，经 slots.inject 随插件卸载一起摘除。
+      if (ctx.slots.inject) {
+        // 滚动条样式只能走真样式表；挂在这里，随插件卸载摘掉。
+        ctx.effect(
+          () => installScrollbarStyle(typeof document === 'undefined' ? undefined : document),
+          'dsh-memory-go: 滚动条样式',
+        );
+        try {
+          ctx.slots.inject('conversation.view', () =>
+            ctx.slots.register(
+              {
+                name: 'conversation.view',
+                id: 'memory-browse',
+                order: 20,
+                locale: NS,
+                label: () => t('browseTab'),
+                inject: () => ({ t }),
+              },
+              BrowseTab,
+            ),
+          );
+        } catch {
+          // 宿主没有这个插槽（旧版 DSH）：只保留设置页
         }
       }
     }

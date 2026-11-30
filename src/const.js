@@ -135,6 +135,13 @@ export const SUPERSEDED_WINDOW_DAYS = 7;
 /** 人格吸纳建议条的触发门槛：global 的 confirmed pref 条数。 */
 export const PERSONA_SUGGEST_MIN = 5;
 
+/** 记忆库巡检：每页条数缺省值与硬上限。 */
+export const BROWSE_PAGE = 100;
+export const BROWSE_PAGE_MAX = 500;
+
+/** 巡检单元格的取值字符上限，超出截断并标记（tooltip 只拿得到这一段）。 */
+export const BROWSE_CELL_MAX = 4000;
+
 /** 导出目录名（相对 .dsh/memory/）。 */
 export const EXPORT_DIR = 'export';
 
