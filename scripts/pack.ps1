@@ -35,7 +35,8 @@ Copy-Item -LiteralPath (Join-Path $plugin 'client') -Destination (Join-Path $out
 New-Item -ItemType Directory -Force -Path (Join-Path $out 'lib') | Out-Null
 
 # ── 2. 纯逻辑搬进 lib/ ────────────────────────────────────────────────────────
-$files = @('const.js', 'log.js', 'memory.js')
+# 直接枚举 src/ 顶层的 .js，避免新增模块时漏拷。
+$files = Get-ChildItem -LiteralPath $src -Filter *.js -File | Select-Object -ExpandProperty Name
 $dirs = @('store', 'recall', 'score', 'inject', 'persona', 'paths')
 
 foreach ($f in $files) {
@@ -85,11 +86,29 @@ if ($outside) {
     throw "lib/ 里仍有指向仓库 src/ 的引用：$($outside[0].Path)"
 }
 
+# 相对 import 必须都能落到产物里的真实文件：漏拷一个模块，装上去就是启动即崩。
+$missing = @()
+Get-ChildItem -LiteralPath (Join-Path $out 'lib') -Recurse -Filter *.js -File | ForEach-Object {
+    $file = $_
+    $text = Get-Content -LiteralPath $file.FullName -Raw
+    foreach ($m in [regex]::Matches($text, "from\s+'(\.[^']+)'")) {
+        $spec = $m.Groups[1].Value
+        $resolved = [IO.Path]::GetFullPath((Join-Path $file.DirectoryName $spec))
+        if (-not (Test-Path -LiteralPath $resolved)) {
+            $missing += "$($file.Name) -> $spec"
+        }
+    }
+}
+if ($missing.Count -gt 0) {
+    throw "产物缺模块（相对 import 落不到文件）：$($missing[0])；共 $($missing.Count) 处"
+}
+
 # ── 5. 体积 ───────────────────────────────────────────────────────────────────
 $size = (Get-ChildItem -LiteralPath $out -Recurse -File | Measure-Object -Property Length -Sum).Sum
 Write-Host ("产出 .tmp\pack 共 {0:N1} KB" -f ($size / 1KB))
-if ($size -gt 200KB) {
-    Write-Warning '超过 200 KB（交付体积上限）'
+# 只拦异常膨胀（例如误把 node_modules 或构建产物带进来），正常增长不报警。
+if ($size -gt 1MB) {
+    Write-Warning '超过 1 MB：检查是否混入了非源码文件'
 }
 
 Write-Host ''

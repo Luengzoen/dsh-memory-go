@@ -8,7 +8,7 @@
 
 一条记忆 = 一条带证据指针的离散断言。不是文档，不是可以一直往里堆东西的容器。
 
-[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#技术栈)&nbsp;[![Tests](https://img.shields.io/badge/tests-211%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#已知限制)&nbsp;[![Size](https://img.shields.io/badge/install-375%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#技术栈)
+[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#技术栈)&nbsp;[![Tests](https://img.shields.io/badge/tests-217%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#已知限制)&nbsp;[![Size](https://img.shields.io/badge/install-115%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#技术栈)
 
 [English](README.md)
 
@@ -227,7 +227,7 @@ memory_recall({ query: "判重", layer: "L3" })          // 关键词检索
 | 运行时 | Node ESM，零编译 | 改完即生效，无构建链 |
 | 进程 | DSH 进程内单例 | 无 IPC、无子进程、无孤儿 |
 
-安装体积 **182 KB**，其中代码 160 KB。
+安装包 **115 KB**（tgz），解压后 390 KB，其中代码 364 KB。
 
 ## 数据位置
 

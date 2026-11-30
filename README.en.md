@@ -8,7 +8,7 @@
 
 One memory is one discrete claim with an evidence pointer. Not a document. Not a container you keep piling text into.
 
-[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#stack)&nbsp;[![Tests](https://img.shields.io/badge/tests-211%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#known-limits)&nbsp;[![Size](https://img.shields.io/badge/install-375%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#stack)
+[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#stack)&nbsp;[![Tests](https://img.shields.io/badge/tests-217%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#known-limits)&nbsp;[![Size](https://img.shields.io/badge/install-115%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#stack)
 
 [English](README.en.md) · [中文](README.md)
 
@@ -225,7 +225,7 @@ It shows the databases of **the project this session belongs to**, not the one p
 | Runtime | Node ESM, zero compile | edits take effect, no build chain |
 | Process | in-process singleton | no IPC, no subprocess, no orphans |
 
-Install size **182 KB**, of which 160 KB is code.
+Install package **115 KB** (tgz), 390 KB unpacked, of which 364 KB is code.
 
 ## Where the data lives
 
