@@ -68,17 +68,17 @@ const USING = `## Using memory
 **该写什么（任一条就写）：** 踩到坑并找到原因 → "pitfall"；影响后续的决定 → "decision"；
 状态有实质变化 → "state"；本机事实 → scope:"local"。使用者表达偏好或纠正 → 走下面两问。
 
-**写之前先分路：**
-1. 被质疑时能指到仓库位置核对吗？能 → memory_write。
-2. 换任何项目还该生效吗？该 → persona_write；不该 → memory_write（evidence 写「用户原话：…」）。
-   分不清先问使用者；三份文件的分工见 persona_write 的参数说明。
+**写之前先分路：** 问 1，能指到仓库位置核对 → memory_write；
+问 2，换任何项目还该生效 → persona_write，否则 memory_write（evidence 写「用户原话：…」）。
+分不清先问使用者。
 
 **三层怎么写：** 新领域 → layer:"L1"（≤16 字，最多 8）；新枝或改现状 → layer:"L2", parent:<L1 id>；
 具体事实 → layer:"L3", parent:<L2 id>，未归类就省略 parent。
 某个 L2 显示「待更新」→ 用 layer:"L2", supersedes:<旧 L2 id> 重写它。
 
 记细节：memory_recall({query|subject})；展开一支：{tree:true, parent:<id>}。
-与旧结论矛盾 → 带 supersedes:<id>。收尾 → memory_snapshot({label})。`;
+与旧结论矛盾 → 带 supersedes:<id>。收尾 → memory_snapshot({label})。
+读写文件时系统自动附上该文件的坑与决定；按它做事了 → memory_confirm。`;
 
 /** 人格段的固定展示顺序与标签。 */
 const PERSONA_ORDER = [

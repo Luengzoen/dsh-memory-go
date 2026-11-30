@@ -40,6 +40,7 @@ import { checkLayerShape, markParentStale, reparentChildren, rowOf } from './tre
  * @property {'L1'|'L2'|'L3'} layer
  * @property {string} parent_id
  * @property {number} stale
+ * @property {string} session_id
  */
 
 /**
@@ -482,6 +483,9 @@ export function write(db, input, opts = {}) {
   const force = prepared.force === true;
   const notices = [];
 
+  // 写入来源会话；缺省空串表示来源不明
+  const sessionId = tidy(prepared.session_id ?? prepared.sessionId);
+
   /** @type {string[]} */
   const superseded = [];
   /** @type {string} */
@@ -584,8 +588,8 @@ export function write(db, input, opts = {}) {
         `INSERT INTO fact
            (id, scope, kind, subject, claim, evidence, status, supersedes,
             confidence, hits, used, created_at, verified_at, last_hit_at,
-            layer, parent_id, stale)
-         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 0, 0, ?, ?, '', ?, ?, 0)`,
+            layer, parent_id, stale, session_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 0, 0, ?, ?, '', ?, ?, 0, ?)`,
         id,
         scope,
         kind,
@@ -598,6 +602,7 @@ export function write(db, input, opts = {}) {
         verifiedAt,
         layer,
         effectiveParent,
+        sessionId,
       );
 
       if (layer === 'L3' && markParentStale(tx, effectiveParent)) {
@@ -846,6 +851,54 @@ export function listFacts(db, q = {}) {
     ...params,
     limit,
     offset,
+  );
+}
+
+/**
+ * 某个会话写入的条目（按 created_at 倒序）。
+ *
+ * @param {import('./db.js').MemoryDb} db
+ * @param {string} sessionId
+ * @param {{limit?: number, status?: string}} [opts]
+ * @returns {FactRow[]}
+ */
+export function factsBySession(db, sessionId, opts = {}) {
+  const id = String(sessionId ?? '').trim();
+  if (id === '') return [];
+  const limit = Math.max(1, Math.min(500, Number(opts.limit) || 50));
+  const status = String(opts.status ?? 'active');
+  return db.all(
+    `SELECT * FROM fact WHERE session_id = ? AND status = ?
+      ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+    id,
+    status,
+    limit,
+  );
+}
+
+/**
+ * 按 evidence 里的文件指针找关联事实。
+ *
+ * evidence 形态为「路径」或「路径#L12」，按前缀匹配。
+ *
+ * @param {import('./db.js').MemoryDb} db
+ * @param {string} filePath 已规范化的文件路径（正斜杠）
+ * @param {{limit?: number}} [opts]
+ * @returns {FactRow[]}
+ */
+export function factsByEvidenceFile(db, filePath, opts = {}) {
+  const p = String(filePath ?? '').trim();
+  if (p === '') return [];
+  const limit = Math.max(1, Math.min(50, Number(opts.limit) || 8));
+  return db.all(
+    `SELECT * FROM fact
+      WHERE status = 'active'
+        AND (evidence = ? OR evidence LIKE ? OR evidence LIKE ?)
+      ORDER BY rowid DESC LIMIT ?`,
+    p,
+    `${p}#%`,
+    `${p} %`,
+    limit,
   );
 }
 

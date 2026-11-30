@@ -148,11 +148,19 @@ test('apply：打开三个库、注册五个工具与 /memory 命令、挂上 we
   assert.ok(svc, '服务实例存在');
   assert.equal(svc.ready, true, svc.lastError);
 
-  // 六个工具：五个记忆 + 一个人格写入
-  for (const name of ['memory_write', 'memory_recall', 'memory_snapshot', 'memory_lint', 'memory_forget', 'persona_write']) {
+  // 七个工具：五个记忆 + 一个采纳确认 + 一个人格写入
+  for (const name of [
+    'memory_write',
+    'memory_recall',
+    'memory_confirm',
+    'memory_snapshot',
+    'memory_lint',
+    'memory_forget',
+    'persona_write',
+  ]) {
     assert.ok(ctx.__tools.has(name), `缺工具 ${name}`);
   }
-  assert.equal(ctx.__tools.size, 6, '不多不少六个');
+  assert.equal(ctx.__tools.size, 7, '不多不少七个');
 
   // 每个工具都有描述、参数、output.schema、execute
   for (const [name, def] of ctx.__tools) {

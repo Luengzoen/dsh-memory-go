@@ -2,12 +2,15 @@
 //
 // 对外提供 MemoryService / createMemoryService；插件层只负责宿主接线。
 
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 
 import {
   CAP,
   LAYERS,
   LIMIT_MAX,
+  NUDGE_COOLDOWN_MS,
+  NUDGE_MAX_PER_SESSION,
+  NUDGE_MIN_ACTIVITY,
   PERSONA_SEG,
   RECENT_N,
   SUPERSEDED_WINDOW_DAYS,
@@ -32,6 +35,8 @@ import {
   clampSummary,
   countByScope,
   confirmUsage,
+  factsByEvidenceFile,
+  factsBySession,
   findActiveBySubject,
   forget as forgetRow,
   latestSupersedePair,
@@ -52,6 +57,24 @@ import {
   treeOf,
   unclassified,
 } from './store/tree.js';
+
+/**
+ * 把文件路径归一化成相对项目根、正斜杠的形式。
+ *
+ * 不在项目内时返回空串（不推别的项目的事实）。
+ *
+ * @param {string} projectRoot
+ * @param {string} filePath
+ * @returns {string}
+ */
+export function normalizeToProject(projectRoot, filePath) {
+  const raw = String(filePath ?? '').trim();
+  if (raw === '') return '';
+  const abs = isAbsolute(raw) ? raw : resolve(projectRoot, raw);
+  const rel = relative(projectRoot, abs);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return '';
+  return rel.replace(/\\/g, '/');
+}
 
 /**
  * 按 kind 与 claim 内容判定写入 scope，缺省 project。
@@ -138,7 +161,7 @@ export class MemoryService {
    */
   notify(scope, table, op) {
     if (!this.changeSink) return;
-    if (scope === 'global') return;
+    if (scope === 'global') return; // 全局库不在巡视范围
     const db = dbFileNameOf(/** @type {any} */ (scope === 'all' ? 'project' : scope));
     this.changeSink({ db, table, op });
   }
@@ -290,17 +313,21 @@ export class MemoryService {
    * 写一条记忆；scope 缺省时由 judgeScope 判定。
    *
    * @param {Record<string, any>} input
-   * @param {{allowVerified?: boolean}} [opts]
+   * @param {{allowVerified?: boolean, sessionId?: string}} [opts]
    * @returns {any}
    */
   write(input, opts = {}) {
     const scope = input?.scope || judgeScope({ kind: input?.kind, claim: input?.claim });
     const db = this.db(scope);
     if (!db) return { ok: false, code: 'E_NO_DB', message: `scope=${scope} 的库没打开`, hint: '检查设置页状态行' };
-    const result = writeRow(db, { ...input, scope }, opts);
+    const sessionId = typeof opts.sessionId === 'string' ? opts.sessionId : '';
+    const result = writeRow(db, { ...input, scope, session_id: sessionId }, opts);
     if (result.ok) {
       this.bumpSessionForWrite();
       this.notify(/** @type {any} */ (scope), 'fact', 'insert');
+      if (sessionId !== '') {
+        this.sessionState(sessionId).lastWriteAt = Date.now();
+      }
     }
     return result;
   }
@@ -882,7 +909,21 @@ export class MemoryService {
   sessionState(sessionId) {
     let st = this.sessions.get(sessionId);
     if (!st) {
-      st = { rearmed: false, personaDirty: false, injectedFull: 0, memorySegDigest: '', personaSegDigest: '' };
+      st = {
+        rearmed: false,
+        personaDirty: false,
+        injectedFull: 0,
+        memorySegDigest: '',
+        personaSegDigest: '',
+        /** 本会话最近一次写入的时刻（ms）；0 表示还没写过 */
+        lastWriteAt: 0,
+        /** 本会话已提醒过「闭环整理」的次数，用于守卫 */
+        nudgeCount: 0,
+        /** 上次提醒发生在哪个 turn，同 turn 不重复提醒 */
+        nudgedTurn: 0,
+        /** 已推送过关联事实的文件路径，避免同一文件重复推 */
+        pushedFiles: new Set(),
+      };
       this.sessions.set(sessionId, st);
     }
     return st;
@@ -1015,13 +1056,8 @@ export class MemoryService {
   }
 
   /** 直接引用某条记忆（模型在 evidence 里写了 id 时）。 */
-  confirm(id) {
-    for (const scope of /** @type {const} */ (['project', 'global', 'local'])) {
-      const db = this.db(scope);
-      if (!db || db.closed) continue;
-      if (confirmUsage(db, id, 'explicit')) return { ok: true, id };
-    }
-    return { ok: false, message: `没有 ${id}` };
+  confirmLegacy(id) {
+    return this.confirm(id, 'explicit');
   }
 
   /** 某个字段是否已被同 subject 占用（UI 写入前的预检）。 */
@@ -1029,6 +1065,129 @@ export class MemoryService {
     const db = this.db(/** @type {any} */ (scope));
     if (!db) return null;
     return findActiveBySubject(db, scope, subject) ?? null;
+  }
+
+  /**
+   * 某个会话写入的条目。
+   *
+   * @param {string} sessionId
+   * @param {{scope?: 'project'|'global'|'local', limit?: number}} [opts]
+   * @returns {{ok: boolean, session_id: string, facts: any[], message?: string}}
+   */
+  factsOfSession(sessionId, opts = {}) {
+    const scope = opts.scope ?? 'project';
+    const db = this.db(scope);
+    if (!db || db.closed) return { ok: false, session_id: sessionId, facts: [], message: `${scope} 库没打开` };
+    const rows = factsBySession(db, sessionId, { limit: opts.limit });
+    return {
+      ok: true,
+      session_id: String(sessionId ?? ''),
+      facts: rows.map((r) => ({
+        id: String(r.id),
+        layer: String(r.layer),
+        kind: String(r.kind),
+        claim: String(r.claim),
+        evidence: String(r.evidence),
+        parent_id: String(r.parent_id ?? ''),
+        created_at: String(r.created_at),
+      })),
+    };
+  }
+
+  /**
+   * 某个文件在记忆里挂了哪些事实。
+   *
+   * 路径先相对项目根归一化，再按 evidence 前缀匹配；同一会话里同一个文件只推一次。
+   *
+   * @param {string} filePath 绝对路径或相对项目根的路径
+   * @param {string} sessionId
+   * @returns {{facts: {id: string, kind: string, claim: string, evidence: string}[], fresh: boolean}}
+   */
+  factsForFile(filePath, sessionId) {
+    const db = this.db('project');
+    if (!db || db.closed) return { facts: [], fresh: false };
+
+    const rel = normalizeToProject(this.projectRoot, filePath);
+    if (rel === '') return { facts: [], fresh: false };
+
+    const st = sessionId === '' ? null : this.sessionState(sessionId);
+    if (st && st.pushedFiles.has(rel)) return { facts: [], fresh: false };
+
+    let rows = [];
+    try {
+      rows = factsByEvidenceFile(db, rel, { limit: 8 });
+      // 早期条目可能记的是绝对路径
+      if (rows.length === 0 && rel !== filePath) {
+        rows = factsByEvidenceFile(db, String(filePath).replace(/\\/g, '/'), { limit: 8 });
+      }
+    } catch {
+      return { facts: [], fresh: false };
+    }
+    if (rows.length === 0) return { facts: [], fresh: false };
+
+    if (st) st.pushedFiles.add(rel);
+    return {
+      facts: rows.map((r) => ({
+        id: String(r.id),
+        kind: String(r.kind),
+        claim: String(r.claim),
+        evidence: String(r.evidence),
+      })),
+      fresh: true,
+    };
+  }
+
+  /**
+   * 闭环窗口：这个 turn 该不该提醒整理记忆。
+   *
+   * @param {string} sessionId
+   * @param {number} turn
+   * @param {number} activity 本 turn 的实质工具调用数
+   * @returns {{nudge: boolean, reason: string}}
+   */
+  shouldNudge(sessionId, turn, activity) {
+    if (!this.enabled || !this.ready) return { nudge: false, reason: 'disabled' };
+    const st = this.sessionState(sessionId);
+
+    if (st.nudgedTurn === turn) return { nudge: false, reason: 'already-nudged-this-turn' };
+    if (st.nudgeCount >= NUDGE_MAX_PER_SESSION) return { nudge: false, reason: 'session-cap' };
+    if (activity < NUDGE_MIN_ACTIVITY) return { nudge: false, reason: 'low-activity' };
+    if (st.lastWriteAt > 0 && Date.now() - st.lastWriteAt < NUDGE_COOLDOWN_MS) {
+      return { nudge: false, reason: 'recently-written' };
+    }
+    return { nudge: true, reason: 'due' };
+  }
+
+  /**
+   * 记一次提醒已发出。
+   *
+   * @param {string} sessionId
+   * @param {number} turn
+   */
+  markNudged(sessionId, turn) {
+    const st = this.sessionState(sessionId);
+    st.nudgeCount += 1;
+    st.nudgedTurn = turn;
+  }
+
+  /**
+   * 记一次「被真正引用」：used +1。
+   *
+   * @param {string} id
+   * @param {string} [note]
+   * @returns {{ok: boolean, id?: string, message?: string}}
+   */
+  confirm(id, note = '') {
+    for (const scope of /** @type {const} */ (['project', 'global', 'local'])) {
+      const db = this.db(scope);
+      if (!db || db.closed) continue;
+      if (confirmUsage(db, id, note || 'explicit')) {
+        this.notify(scope, 'fact', 'update');
+        this.notify(scope, 'feedback', 'insert');
+        return { ok: true, id };
+      }
+    }
+    return { ok: false, message: `没有 ${id}` };
   }
 }
 

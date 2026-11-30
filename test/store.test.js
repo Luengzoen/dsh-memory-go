@@ -10,6 +10,8 @@ import { openDb } from '../src/store/db.js';
 import {
   countByScope,
   charLen,
+  factsByEvidenceFile,
+  factsBySession,
   forget,
   listFacts,
   nearDupSimilarity,
@@ -67,10 +69,13 @@ test('建库：表、索引、两张 FTS5、三个触发器都在，且 v2 的�
   assert.ok(byType('table').includes('fact_tri'));
   assert.deepEqual(byType('trigger').sort(), ['fact_ad', 'fact_ai', 'fact_au']);
   // 三个新索引；ux_fact_subject 已删
-  for (const name of ['ix_fact_layer', 'ix_fact_parent', 'ux_fact_l1_title']) {
+  for (const name of ['ix_fact_layer', 'ix_fact_parent', 'ux_fact_l1_title', 'ix_fact_session']) {
     assert.ok(byType('index').includes(name), `缺索引 ${name}`);
   }
   assert.equal(byType('index').includes('ux_fact_subject'), false, 'subject 唯一索引必须已删除');
+  // v3：session_id 列就位
+  const cols = db.all(`SELECT name FROM pragma_table_xinfo('fact')`).map((c) => String(c.name));
+  assert.ok(cols.includes('session_id'), 'v3 要有 session_id 列');
   db.close();
 });
 
@@ -91,8 +96,7 @@ test('WAL：journal_mode 是 wal，重启后回放不丢', async () => {
   again.close();
 });
 
-test('迁移：schema_version 前进到 2，重复打开幂等', async () => {
-  const path = join(box.dshHome, 'migrate.db');
+test('迁移：schema_version 前进到当前版本，重复打开幂等', async () => {  const path = join(box.dshHome, 'migrate.db');
   const db = await openDb(path);
   const v = db.get(`SELECT v FROM meta WHERE k = 'schema_version'`);
   assert.equal(v.v, String(SCHEMA_VERSION));
@@ -718,6 +722,91 @@ test('listFacts：可按 layer / parent / kind 过滤', async () => {
   assert.equal(listFacts(db, { layer: 'L3', parent: l2 }).length, 2);
   assert.equal(listFacts(db, { layer: 'L3', parent: l1 }).length, 0);
   assert.equal(listFacts(db, { layer: 'L3', kind: 'pitfall' }).length, 1);
+  db.close();
+});
+
+test('session_id：写入时落库，按会话可回溯，缺省为空串', async () => {
+  const db = await freshDb('sessionid');
+  const { l2 } = makeBranch(db, '会话');
+
+  // 不带 session_id：空串，表示来源不明（v3 之前的行也是这个形态）
+  const plain = write(db, { layer: 'L3', parent: l2, kind: 'tech', claim: '没有会话来源的结论甲', evidence: 'a.md' });
+  assert.equal(plain.ok, true, JSON.stringify(plain));
+
+  // 带 session_id
+  const tagged = write(db, {
+    layer: 'L3',
+    parent: l2,
+    kind: 'pitfall',
+    claim: '带会话来源的结论乙',
+    evidence: 'b.md',
+    session_id: 'session-aaa',
+  });
+  assert.equal(tagged.ok, true, JSON.stringify(tagged));
+
+  const other = write(db, {
+    layer: 'L3',
+    parent: l2,
+    kind: 'decision',
+    claim: '另一个会话写下的结论丙',
+    evidence: 'c.md',
+    session_id: 'session-bbb',
+  });
+  assert.equal(other.ok, true, JSON.stringify(other));
+
+  assert.equal(db.get(`SELECT session_id FROM fact WHERE id = ?`, plain.id).session_id, '');
+  assert.equal(db.get(`SELECT session_id FROM fact WHERE id = ?`, tagged.id).session_id, 'session-aaa');
+
+  const a = factsBySession(db, 'session-aaa');
+  assert.equal(a.length, 1);
+  assert.equal(a[0].id, tagged.id);
+
+  const b = factsBySession(db, 'session-bbb');
+  assert.equal(b.length, 1);
+  assert.equal(b[0].id, other.id);
+
+  // 不存在的会话、空串都返回空数组
+  assert.deepEqual(factsBySession(db, 'session-ccc'), []);
+  assert.deepEqual(factsBySession(db, ''), []);
+  db.close();
+});
+
+test('factsByEvidenceFile：按 evidence 前缀命中，带 #L 后缀也能匹配', async () => {
+  const db = await freshDb('evidencefile');
+  const { l2 } = makeBranch(db, '文件');
+
+  const a = write(db, {
+    layer: 'L3',
+    parent: l2,
+    kind: 'pitfall',
+    claim: '改这个文件前先看这条坑',
+    evidence: 'plugin/lib/index.js#L42',
+  });
+  const b = write(db, {
+    layer: 'L3',
+    parent: l2,
+    kind: 'decision',
+    claim: '这个文件的写入口只有一个',
+    evidence: 'plugin/lib/index.js',
+  });
+  const c = write(db, {
+    layer: 'L3',
+    parent: l2,
+    kind: 'tech',
+    claim: '另一个文件的技术结论',
+    evidence: 'src/other.js#L1',
+  });
+  assert.equal(a.ok, true, JSON.stringify(a));
+  assert.equal(b.ok, true, JSON.stringify(b));
+  assert.equal(c.ok, true, JSON.stringify(c));
+
+  const hit = factsByEvidenceFile(db, 'plugin/lib/index.js');
+  assert.equal(hit.length, 2, '两条都挂在这个文件上');
+  assert.deepEqual(hit.map((r) => r.id).sort(), [a.id, b.id].sort());
+
+  assert.equal(factsByEvidenceFile(db, 'src/other.js').length, 1);
+  assert.equal(factsByEvidenceFile(db, 'src/nowhere.js').length, 0);
+  assert.equal(factsByEvidenceFile(db, '').length, 0);
   db.close();
 });
 

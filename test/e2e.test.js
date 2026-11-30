@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 
 import { makeSandbox, track } from './_sandbox.js';
-import { CAP, L1_MAX, RECENT_N } from '../src/const.js';
+import { CAP, L1_MAX, NUDGE_MAX_PER_SESSION, NUDGE_MIN_ACTIVITY, RECENT_N } from '../src/const.js';
 import { MemoryService, judgeScope } from '../src/memory.js';
 import { estimateTokens } from '../src/inject/render.js';
 
@@ -586,5 +586,144 @@ test('★ 满额注入的 token 上限', async () => {
 test('estimateTokens 仍在用（注入预览与预算同源）', () => {
   assert.ok(estimateTokens('中文') > 0);
 });
+
+test('闭环窗口守卫：同 turn 不重复、活动量不足不打扰、会话有上限、刚写过放过', async () => {
+  const fresh = new MemoryService({ dshHome: box.dshHome, projectRoot: box.projectRoot });
+  const r = await fresh.open();
+  assert.equal(r.ok, true, r.error);
+
+  const sid = 'nudge-guard';
+  // 活动量不足 → 不提醒
+  assert.equal(fresh.shouldNudge(sid, 1, 0).nudge, false);
+  assert.equal(fresh.shouldNudge(sid, 1, NUDGE_MIN_ACTIVITY - 1).nudge, false);
+
+  // 活动量够了 → 提醒
+  assert.equal(fresh.shouldNudge(sid, 1, NUDGE_MIN_ACTIVITY).nudge, true);
+
+  // 标记后同 turn 不再提醒
+  fresh.markNudged(sid, 1);
+  assert.equal(fresh.shouldNudge(sid, 1, NUDGE_MIN_ACTIVITY).nudge, false);
+  assert.equal(fresh.shouldNudge(sid, 1, NUDGE_MIN_ACTIVITY).reason, 'already-nudged-this-turn');
+
+  // 换 turn 可以再提醒
+  assert.equal(fresh.shouldNudge(sid, 2, NUDGE_MIN_ACTIVITY).nudge, true);
+
+  // 会话上限：达到 NUDGE_MAX_PER_SESSION 后不再提醒
+  for (let i = 2; i <= NUDGE_MAX_PER_SESSION; i += 1) fresh.markNudged(sid, i);
+  assert.equal(fresh.shouldNudge(sid, 99, NUDGE_MIN_ACTIVITY).reason, 'session-cap');
+
+  // 刚写过 → 放过（用另一个会话，避免受上面计数影响）
+  const sid2 = 'nudge-recent-write';
+  fresh.write(
+    { layer: 'L3', kind: 'tech', claim: '刚写过的结论', evidence: 'x.md', scope: 'project' },
+    { sessionId: sid2 },
+  );
+  assert.equal(fresh.shouldNudge(sid2, 1, NUDGE_MIN_ACTIVITY).reason, 'recently-written');
+
+  fresh.close();
+});
+
+test('会话归属：write 带 sessionId 落库，factsOfSession 能按会话取回', async () => {
+  const fresh = new MemoryService({ dshHome: box.dshHome, projectRoot: box.projectRoot });
+  const r = await fresh.open();
+  assert.equal(r.ok, true, r.error);
+
+  const sid = 'session-owner-test';
+  const w = fresh.write(
+    {
+      layer: 'L3',
+      kind: 'pitfall',
+      claim: '按会话回溯的一条坑',
+      evidence: 'docs/x.md#L1',
+      scope: 'project',
+      force: true,
+    },
+    { sessionId: sid },
+  );
+  assert.equal(w.ok, true, JSON.stringify(w));
+
+  const got = fresh.factsOfSession(sid);
+  assert.equal(got.ok, true);
+  assert.equal(got.session_id, sid);
+  assert.ok(got.facts.some((f) => f.id === w.id), '能按会话取回刚写的那条');
+
+  // 别的会话取不到
+  assert.equal(fresh.factsOfSession('session-other').facts.length, 0);
+
+  fresh.close();
+});
+
+test('文件推送：按 evidence 文件命中，同一会话同一文件只推一次', async () => {
+  const fresh = new MemoryService({ dshHome: box.dshHome, projectRoot: box.projectRoot });
+  const r = await fresh.open();
+  assert.equal(r.ok, true, r.error);
+
+  const rel = 'src/pushed.js';
+  const w = fresh.write(
+    {
+      layer: 'L3',
+      kind: 'pitfall',
+      claim: '这个文件的写入口只有一个',
+      evidence: `${rel}#L10`,
+      scope: 'project',
+      force: true,
+    },
+    { sessionId: 'push-1' },
+  );
+  assert.equal(w.ok, true, JSON.stringify(w));
+
+  const sid = 'push-session';
+  const first = fresh.factsForFile(rel, sid);
+  assert.equal(first.fresh, true, '第一次推');
+  assert.equal(first.facts.length, 1);
+  assert.equal(first.facts[0].id, w.id);
+
+  // 同一会话同一文件第二次 → 不再推
+  const second = fresh.factsForFile(rel, sid);
+  assert.equal(second.fresh, false, '同一会话不重复推');
+
+  // 换个会话 → 重新推
+  const third = fresh.factsForFile(rel, 'push-session-2');
+  assert.equal(third.fresh, true);
+
+  // 没有关联事实的文件 → 不推
+  assert.equal(fresh.factsForFile('src/nothing-here.js', 'push-session-3').fresh, false);
+
+  // 项目外的路径 → 不推
+  assert.equal(fresh.factsForFile('C:/Windows/system32/x.js', 'push-session-4').fresh, false);
+
+  fresh.close();
+});
+
+test('memory_confirm：used 从 0 变 1，与 hits 分开计', async () => {
+  const fresh = new MemoryService({ dshHome: box.dshHome, projectRoot: box.projectRoot });
+  const r = await fresh.open();
+  assert.equal(r.ok, true, r.error);
+
+  const w = fresh.write({
+    layer: 'L3',
+    kind: 'decision',
+    claim: '被采纳时 used 才加一',
+    evidence: 'docs/x.md#L2',
+    scope: 'project',
+    force: true,
+  });
+  assert.equal(w.ok, true, JSON.stringify(w));
+
+  const before = fresh.db('project').get(`SELECT hits, used FROM fact WHERE id = ?`, w.id);
+  assert.equal(before.used, 0);
+
+  const c = fresh.confirm(w.id, 'test');
+  assert.equal(c.ok, true);
+  const after = fresh.db('project').get(`SELECT hits, used FROM fact WHERE id = ?`, w.id);
+  assert.equal(after.used, 1);
+  assert.equal(after.hits, before.hits, 'confirm 不动 hits');
+
+  // 不存在的 id
+  assert.equal(fresh.confirm('m-deadbeef').ok, false);
+
+  fresh.close();
+});
+
 
 export { track };

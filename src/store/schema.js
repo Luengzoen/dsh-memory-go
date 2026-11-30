@@ -1,9 +1,10 @@
-// 建表 DDL 与迁移表；当前 schema 版本 2。
+// 建表 DDL 与迁移表；当前 schema 版本 3。
 
 /**
  * 全量建表语句：新库一步建到当前版本。
  * fact 为三层树节点表：layer 取 L1/L2/L3，parent_id 为父节点（空串未归类），stale=1 表示摘要待重写；
- * status 取 active / superseded / archived，仅 active 参与召回与导出。
+ * status 取 active / superseded / archived，仅 active 参与召回与导出；
+ * session_id 为写入来源会话，空串表示来源不明。
  * fact_fts / fact_tri 由增删改触发器同步，更新触发器仅覆盖 claim / subject / evidence。
  * snapshot.summary 仅为读取既有行保留，新写入恒为空串。
  */
@@ -26,7 +27,8 @@ CREATE TABLE IF NOT EXISTS fact (
   last_hit_at  TEXT NOT NULL DEFAULT '',
   layer        TEXT NOT NULL DEFAULT 'L3',
   parent_id    TEXT NOT NULL DEFAULT '',
-  stale        INTEGER NOT NULL DEFAULT 0
+  stale        INTEGER NOT NULL DEFAULT 0,
+  session_id   TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS ix_fact_scope_status ON fact(scope, status, kind);
@@ -172,6 +174,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_fact_l1_title
   ON fact(scope, claim) WHERE layer = 'L1' AND status = 'active';
 `;
 
+/** v3 索引：按会话回溯条目来源。 */
+const V3_INDEXES = `
+CREATE INDEX IF NOT EXISTS ix_fact_session ON fact(session_id) WHERE session_id <> '';
+`;
 /** 迁移表：version 为目标版本，up 为升到该版本的动作；每步独立事务，失败回滚且 meta 不前进。 */
 export const MIGRATIONS = [
   {
@@ -192,7 +198,14 @@ export const MIGRATIONS = [
       db.exec(V2_INDEXES);
     },
   },
+  {
+    version: 3,
+    up(db) {
+      db.exec(`ALTER TABLE fact ADD COLUMN session_id TEXT NOT NULL DEFAULT '';`);
+      db.exec(V3_INDEXES);
+    },
+  },
 ];
 
-/** 额外导出 v1 建表语句与 v2 索引片段。 */
-export { V1_SQL, V2_INDEXES };
+/** 额外导出 v1 建表语句与 v2/v3 索引片段。 */
+export { V1_SQL, V2_INDEXES, V3_INDEXES };

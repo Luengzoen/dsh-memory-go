@@ -12,7 +12,7 @@ import * as log from '../../src/log.js';
 import * as personaFiles from '../../src/persona/files.js';
 import { pickWorkspaceProject } from '../../src/paths/resolve.js';
 import { readSelection, writeSelection } from '../../src/paths/selection.js';
-import { CAP, L1_MAX, LAYERS, LIMIT_MAX, RECENT_N } from '../../src/const.js';
+import { CAP, FILE_PUSH_MAX, L1_MAX, LAYERS, LIMIT_MAX, RECENT_N } from '../../src/const.js';
 import { BrowseHost, EVENTS_PATH } from './browse.js';
 
 /** RPC 路由前缀；Client 面按同一路径请求。 */
@@ -34,6 +34,16 @@ let pluginCtx = null;
  */
 export function getService() {
   return service;
+}
+
+/**
+ * 从入参里取会话标识。
+ *
+ * @param {any} agent
+ * @returns {string}
+ */
+function prependContext(ours, theirs) {
+  return [ours, ...(Array.isArray(theirs) ? theirs : [])];
 }
 
 /**
@@ -66,6 +76,89 @@ function memoryMessage(text, kind) {
     content: [{ type: 'text', text }],
     source: { kind: 'dsh-memory-go', form: 'memory-context', segment: kind },
   };
+}
+
+/**
+ * 包装一条带 form 的上下文消息（文件推送 / 闭环窗口用）。
+ *
+ * @param {string} text
+ * @param {string} segment 'file-facts' | 'wrap-up'
+ * @param {string} summary 一行摘要，notice 形态必填，上限 120 字
+ * @returns {{role: 'user', id: string, content: Array<{type: 'text', text: string}>, source: object}}
+ */
+function contextMessage(text, segment, summary) {
+  return {
+    role: 'user',
+    id: randomUUID(),
+    content: [{ type: 'text', text }],
+    source: {
+      kind: 'dsh-memory-go',
+      form: 'notice',
+      segment,
+      summary: String(summary ?? '').slice(0, 120),
+    },
+  };
+}
+
+/** 参与「文件触碰推送」的工具：只认带 file_path 的读写类工具。 */
+const FILE_TOOLS = new Set(['read', 'edit', 'write']);
+
+/** 参与「本轮活动量」统计的工具：实质改动类。 */
+const ACTIVITY_TOOLS = new Set(['edit', 'write', 'pwsh', 'bash']);
+
+/** 每个会话每个 turn 的活动量计数，键为 `${sessionId}:${turn}`。 */
+const turnActivity = new Map();
+
+/**
+ * 渲染「这个文件挂着哪些记忆」。
+ *
+ * @param {string} filePath
+ * @param {{id: string, kind: string, claim: string}[]} facts
+ * @returns {string}
+ */
+function renderFileFacts(filePath, facts) {
+  const lines = facts.slice(0, FILE_PUSH_MAX).map((f) => `- [${f.kind}] ${f.claim} (${f.id})`);
+  return [
+    '<system-reminder>',
+    `记忆里这个文件挂着 ${facts.length} 条结论（${filePath}）：`,
+    ...lines,
+    '',
+    '上面是以前踩过的坑与做过的决定，动手前先对一眼。',
+    '如果其中某条正是你这次的依据，用 memory_confirm 记一次采纳；',
+    '如果发现它已经过时，用 memory_write 带 supersedes 改写它。',
+    '</system-reminder>',
+  ].join('\n');
+}
+
+/**
+ * 渲染闭环整理窗口。
+ *
+ * @param {string} sessionId
+ * @param {number} turn
+ * @param {number} activity
+ * @returns {string}
+ */
+function renderNudge(sessionId, turn, activity) {
+  const own = service?.factsOfSession(sessionId, { limit: 5 });
+  const wrote = own?.facts?.length ?? 0;
+  const lines = [
+    '<system-reminder>',
+    `## 本轮收尾（turn ${turn}，${activity} 次实质操作）`,
+    '',
+    '这轮做了不少事。按记忆协议过一遍下面三类，有就写，没有就明确说没有：',
+    '',
+    '1. **踩到的坑**：哪条命令/哪个 API 报了错，你最后怎么绕过去的？→ memory_write(kind:"pitfall")',
+    '2. **做过的决定**：哪个选择会影响后续工作，为什么这么选？→ memory_write(kind:"decision")',
+    '3. **状态变化**：项目进展、版本、结构有实质变化？→ memory_write(kind:"state")',
+    '',
+    wrote > 0
+      ? `本会话已写入 ${wrote} 条；如果是新的坑/决定/状态，继续写；重复的不要写。`
+      : '本会话还没有写入任何记忆。',
+    '',
+    '三类都不成立就回一句「本轮无新增记忆」，不要为了写而写。',
+    '</system-reminder>',
+  ];
+  return lines.join('\n');
 }
 
 /**
@@ -281,6 +374,32 @@ function toolDefinitions() {
       },
     },
     {
+      name: 'memory_confirm',
+      description: [
+        '把「这条记忆真的被用上了」记下来：used +1，并写一条 confirmed 反馈。',
+        '',
+        '**与 hits 的区别：** hits 是「被召回/被注入过」（系统自动记，你不用管）；',
+        'used 是「被采纳进结论」。只有你明确拿它当依据时才算。',
+        '',
+        '什么时候用：',
+        '  · 你按某条 pitfall 避开了坑 → confirm 它；',
+        '  · 你按某条 decision 的结论做事 → confirm 它；',
+        '  · 你在回复里引用了某条记忆的结论 → confirm 它。',
+        '什么时候不要用：只是读了一遍、觉得有点关系，但没有真的依据它做事。',
+        '',
+        '也可以在 memory_write 的 evidence 里直接写 m-xxxxxxxx，系统会自动 confirm 那条。',
+      ].join('\n'),
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id'],
+        properties: {
+          id: { type: 'string', description: '被采纳的条目 id（m-xxxxxxxx）。' },
+          note: { type: 'string', description: '一句话说明怎么用上的，可选。' },
+        },
+      },
+    },
+    {
       name: 'memory_lint',
       description: [
         '体检：失效引用（evidence 指向的文件已经不在了）、断掉的 supersedes 指针、各库条数，',
@@ -398,8 +517,8 @@ function registerTools(ctx) {
             schema: { type: 'string' },
             render: (_args, value) => renderJsonText(value),
           },
-          async execute(args) {
-            const result = await runTool(def.name, args ?? {});
+          async execute(args, exec) {
+            const result = await runTool(def.name, args ?? {}, sessionKeyOf(exec?.agent));
             // execute 只返回无损 JSON；这里统一序列化成字符串，符合 output.schema
             return JSON.stringify(result ?? { ok: false, message: '没有返回值' });
           },
@@ -414,9 +533,10 @@ function registerTools(ctx) {
  *
  * @param {string} name
  * @param {Record<string, any>} args
+ * @param {string} [sessionId] 调用方会话，写入时落进 fact.session_id
  * @returns {Promise<any>}
  */
-async function runTool(name, args) {
+async function runTool(name, args, sessionId = '') {
   if (!service || !service.ready) {
     return {
       ok: false,
@@ -428,9 +548,11 @@ async function runTool(name, args) {
   switch (name) {
     case 'memory_write':
       // supersedes 后的改挂与「待更新」标记都在 write() 事务内完成，此处无需回调。
-      return service.write(args);
+      return service.write(args, { sessionId });
     case 'memory_recall':
-      return service.recall(args, { stepKey: recallStepKey() });
+      return service.recall(args, { stepKey: recallStepKey(sessionId) });
+    case 'memory_confirm':
+      return service.confirm(String(args.id ?? ''), String(args.note ?? 'explicit'));
     case 'memory_snapshot':
       // 入参只取 label；缺失时回退 summary 与默认名
       return service.snapshot({ label: String(args.label ?? args.summary ?? '阶段存档'), scope: args.scope });
@@ -453,10 +575,15 @@ async function runTool(name, args) {
   }
 }
 
-/** 当前步骤标识，用于同轮同参召回去重。 */
-let currentStepKey = '';
-function recallStepKey() {
-  return currentStepKey;
+/** 当前步骤标识，用于同轮同参召回去重。按会话分开，避免多会话互相污染。 */
+const stepKeyBySession = new Map();
+
+/**
+ * @param {string} [sessionId]
+ * @returns {string}
+ */
+function recallStepKey(sessionId = '') {
+  return stepKeyBySession.get(sessionId) ?? '';
 }
 
 /**
@@ -848,20 +975,20 @@ async function handleRpc(req, res) {
     return;
   }
 
-  try {
-    // 巡检方法是只读查询，走独立的连接池；其余写方法仍由 rpcDispatch 处理。
-    const method = String(payload?.method ?? '');
-    if (method.startsWith('browse.') && browseHost !== null) {
-      try {
-        const out = await browseHost.rpc(method, payload?.params ?? {});
-        send(out.ok === false ? 400 : 200, { id: payload?.id ?? null, ...out });
-      } catch (err) {
-        log.error('巡检失败：%o', err);
-        send(500, { ok: false, message: err instanceof Error ? err.message : String(err) });
-      }
-      return;
+  // 巡检方法是只读查询，走独立的连接池；其余写方法仍由 rpcDispatch 处理。
+  const method = String(payload?.method ?? '');
+  if (method.startsWith('browse.') && browseHost !== null) {
+    try {
+      const out = await browseHost.rpc(method, payload?.params ?? {});
+      send(out.ok === false ? 400 : 200, { id: payload?.id ?? null, ...out });
+    } catch (err) {
+      log.error('巡检失败：%o', err);
+      send(500, { ok: false, message: err instanceof Error ? err.message : String(err) });
     }
+    return;
+  }
 
+  try {
     const out = await rpcDispatch(payload, service, pluginCtx);
     send(out.status ?? 200, out.body);
   } catch (err) {
@@ -1178,7 +1305,7 @@ export function apply(ctx, config = {}) {
         if (!svc.ready) return decision;
 
         const sessionId = sessionKeyOf(agent);
-        currentStepKey = `${sessionId}:${turn ?? 1}:${step ?? 1}`;
+        stepKeyBySession.set(sessionId, `${sessionId}:${turn ?? 1}:${step ?? 1}`);
         svc.endStep();
 
         let injected;
@@ -1221,7 +1348,93 @@ export function apply(ctx, config = {}) {
     'dsh-memory-go: compaction rearmed',
   );
 
-  // 设置页 RPC 路由 + 「记忆」tab 的变更流
+  // 文件触碰 → 推送该文件挂着的记忆事实。
+  //
+  // 触发点是工具的 file_path 参数；同一会话里同一个文件只推一次，
+  // 单次最多 FILE_PUSH_MAX 条。
+  ctx.effect(
+    () =>
+      ctx.on('tools/post-execute', async (exec, _result, next) => {
+        const downstream = await next();
+        try {
+          if (!svc.enabled || !svc.ready) return downstream;
+          if (downstream.kind !== 'accept') return downstream;
+
+          const name = String(exec?.name ?? '');
+          if (!FILE_TOOLS.has(name)) return downstream;
+
+          const args = exec?.arguments ?? {};
+          const filePath = typeof args.file_path === 'string' ? args.file_path : '';
+          if (filePath === '') return downstream;
+
+          const sessionId = sessionKeyOf(exec?.agent);
+          const hit = svc.factsForFile(filePath, sessionId);
+          if (!hit.fresh || hit.facts.length === 0) return downstream;
+
+          const text = renderFileFacts(filePath, hit.facts);
+          const msg = contextMessage(text, 'file-facts', `${hit.facts.length} 条关联记忆`);
+          log.debug('文件推送 %s（%d 条）', filePath, hit.facts.length);
+          return { ...downstream, additionalContexts: prependContext(msg, downstream.additionalContexts) };
+        } catch (err) {
+          log.warn('文件触碰推送失败：%o', err);
+          return downstream;
+        }
+      }),
+    'dsh-memory-go: 文件触碰推送',
+  );
+
+  // 闭环整理窗口：turn 结束且有实质改动时推一步。
+  //
+  // 守卫见 svc.shouldNudge()：同 turn 不重复、会话次数上限、
+  // 写入冷却、本 turn 活动量门槛。
+  ctx.effect(
+    () =>
+      ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
+        try {
+          if (!svc.enabled || !svc.ready) return;
+          if (signal?.aborted) return;
+
+          const sessionId = sessionKeyOf(agent);
+          const activity = turnActivity.get(`${sessionId}:${turn ?? 0}`) ?? 0;
+          const gate = svc.shouldNudge(sessionId, turn ?? 0, activity);
+          if (!gate.nudge) {
+            log.debug('闭环窗口跳过：%s', gate.reason);
+            return;
+          }
+
+          const text = renderNudge(sessionId, turn ?? 0, activity);
+          if (text === '') return;
+          svc.markNudged(sessionId, turn ?? 0);
+          agent.steer(contextMessage(text, 'wrap-up', '本轮收尾'));
+          log.debug('闭环窗口已推送（turn=%d, activity=%d）', turn ?? 0, activity);
+        } catch (err) {
+          log.warn('闭环窗口推送失败：%o', err);
+        }
+      }),
+    'dsh-memory-go: 闭环整理窗口',
+  );
+
+  // 活动量计数：turn 里的实质写操作次数。
+  ctx.effect(
+    () =>
+      ctx.on('session/event', (session, event) => {
+        if (event?.type !== 'tool/call') return;
+        const name = String(event?.name ?? '');
+        if (!ACTIVITY_TOOLS.has(name)) return;
+        const sessionId = session?.id ?? session?.sessionId;
+        if (typeof sessionId !== 'string') return;
+        const key = `${sessionId}:${event?.turn ?? 0}`;
+        turnActivity.set(key, (turnActivity.get(key) ?? 0) + 1);
+        // 只留最近 8 个 turn，避免长会话无限增长
+        if (turnActivity.size > 64) {
+          const keep = [...turnActivity.keys()].slice(-32);
+          for (const k of [...turnActivity.keys()]) if (!keep.includes(k)) turnActivity.delete(k);
+        }
+      }),
+    'dsh-memory-go: 活动量计数',
+  );
+
+  // 设置页 RPC 路由
   ctx.inject(['webServer'], (hostCtx) => {
     hostCtx.effect(
       () =>
@@ -1232,8 +1445,10 @@ export function apply(ctx, config = {}) {
         }),
       'dsh-memory-go: rpc route',
     );
+  });
 
-    // 「记忆」tab 的变更流：一条 SSE 长连接，心跳与监视器都按需起。
+  // 「记忆」tab 的变更流：一条 SSE 长连接，心跳与监视器都按需起。
+  ctx.inject(['webServer'], (hostCtx) => {
     browseHost = new BrowseHost({ svc, logger: ctx.logger ?? null });
     hostCtx.effect(
       () =>
