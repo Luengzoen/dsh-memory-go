@@ -77,11 +77,11 @@ test('尺子：能指到仓库位置的一律进库', () => {
 
 test('尺子：换项目仍成立的进人格', () => {
   const cases = [
-    { claim: '称呼为「同僚」', evidence: '用户原话：你可以称呼我为"同僚"' },
-    { claim: '版本号只递增 PATCH 段', evidence: '用户原话：代理只允许自增PATCH部分' },
-    { claim: '回复默认简体中文', evidence: '用户原话：以后都用中文' },
-    { claim: '先做完再解释，别给漂亮的方案', evidence: '用户原话：先做完再解释' },
-    { claim: '偏好无渐变的素色界面', evidence: '用户原话：不要渐变' },
+    { claim: '称呼为「同事」', evidence: '用户原话：你可以称呼我为"同事"' },
+    { claim: '版本号只递增 PATCH 段', evidence: '用户原话：版本号只允许自增末位' },
+    { claim: '回复使用固定语言', evidence: '用户原话：以后都用同一种语言' },
+    { claim: '先交付再说明', evidence: '用户原话：先交付再说明' },
+    { claim: '界面不使用渐变', evidence: '用户原话：不要渐变' },
   ];
   for (const c of cases) {
     assert.equal(route(c), 'persona', `「${c.claim}」应进人格`);
@@ -114,12 +114,12 @@ test('★ 真闸：人格类输入不会产生任何 fact 行', async () => {
   const totalBefore = before.project + before.global + before.local;
 
   // 正确路径：进人格，不进库
-  const input = { claim: '称呼为「同僚」', evidence: '用户原话：你可以称呼我为"同僚"' };
+  const input = { claim: '称呼为「同事」', evidence: '用户原话：你可以称呼我为"同事"' };
   assert.equal(route(input), 'persona');
 
   const wrote = await writePersonaEntry(fresh.personaDir, 'USER', {
     title: '称呼',
-    rule: '称呼为「同僚」。',
+    rule: '称呼为「同事」。',
     evidence: input.evidence,
   });
   assert.equal(wrote.ok, true, JSON.stringify(wrote));
@@ -168,7 +168,7 @@ test('persona_write：四道形状闸都拒，且不写坏文件', async () => {
 test('persona_write：同 evidence 再写是修订，不新增段落', async () => {
   const dir = mkdtempSync(join(box.projectRoot, 'revise-'));
   await ensurePersonaFiles(dir);
-  const ev = '用户原话：代理只允许自增PATCH部分';
+  const ev = '用户原话：版本号只允许自增末位';
 
   const a = await writePersonaEntry(dir, 'SOUL', { title: '版本纪律', rule: '只许自增 PATCH。', evidence: ev });
   assert.equal(a.action, 'added');
@@ -188,13 +188,13 @@ test('persona_write：同 evidence 再写是修订，不新增段落', async () 
 test('persona_write：人在设置页手写的自由段落不被写坏', async () => {
   const dir = mkdtempSync(join(box.projectRoot, 'raw-'));
   await ensurePersonaFiles(dir);
-  const handmade = '先做完，再解释。\n不确定就查文档，不猜。';
+  const handmade = '先交付，再说明。\n不确定就查文档，不猜。';
   await (await import('../src/persona/files.js')).writePersona(dir, 'SOUL', handmade);
 
   const r = await writePersonaEntry(dir, 'SOUL', {
     title: '版本纪律',
     rule: '只许自增 PATCH。',
-    evidence: '用户原话：只许自增PATCH',
+    evidence: '用户原话：只许自增末位',
   });
   assert.equal(r.ok, true);
 
@@ -230,8 +230,8 @@ test('三份文件各装什么：把这次的三条按尺子分派到正确位�
 
   // 一段原话拆成三条，各自归宿不同
   const fromUtterance = [
-    { claim: '版本只许自增 PATCH', evidence: '用户原话：代理只允许自增PATCH部分', key: 'SOUL', title: '版本纪律', rule: '版本号只递增 PATCH 段。' },
-    { claim: '称呼为「同僚」', evidence: '用户原话：你可以称呼我为"同僚"', key: 'USER', title: '称呼', rule: '称呼为「同僚」。' },
+    { claim: '版本只许自增 PATCH', evidence: '用户原话：版本号只允许自增末位', key: 'SOUL', title: '版本纪律', rule: '版本号只递增 PATCH 段。' },
+    { claim: '称呼为「同事」', evidence: '用户原话：你可以称呼我为"同事"', key: 'USER', title: '称呼', rule: '称呼为「同事」。' },
     { claim: '这个插件目前版本是 0.0.1', evidence: '用户原话：所以这个插件目前版本是0.0.1', key: null, title: null, rule: null },
   ];
 

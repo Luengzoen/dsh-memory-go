@@ -537,10 +537,10 @@ test('RPC：status / setEnabled / persona.write / facts.list 全通', async () =
   const on = await call('setEnabled', { enabled: true });
   assert.equal(on.body.enabled, true);
 
-  const wrote = await call('persona.write', { key: 'SOUL', text: '先做完，再解释。' });
+  const wrote = await call('persona.write', { key: 'SOUL', text: '先交付，再说明。' });
   assert.equal(wrote.body.ok, true);
   const read = await call('persona.read');
-  assert.equal(read.body.persona.SOUL, '先做完，再解释。');
+  assert.equal(read.body.persona.SOUL, '先交付，再说明。');
 
   const cleared = await call('persona.write', { key: 'SOUL', text: '' });
   assert.equal(cleared.body.cleared, true);

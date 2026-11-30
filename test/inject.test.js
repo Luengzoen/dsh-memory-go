@@ -112,7 +112,7 @@ test('renderTreeLines：L1 带子节点数，L2 带事实数与「待更新」',
 
 test('renderInject：两级结构，脉络在前、最近变化在后', () => {
   const out = renderInject({
-    persona: { SOUL: '先做完，再解释。', IDENTITY: '', USER: '' },
+    persona: { SOUL: '先交付，再说明。', IDENTITY: '', USER: '' },
     branches: branches(2, 1),
     recent: recent(3),
     counts: { project: 380, global: 812, local: 48 },
@@ -153,7 +153,7 @@ test('★ 脉络永不砍：L3 可以一条不剩，L1/L2 必须在', () => {
     score: 1 - i / 100,
   }));
   const out = renderInject({
-    persona: { SOUL: '只许自增 PATCH。', IDENTITY: '简洁。', USER: '同僚。' },
+    persona: { SOUL: '只许自增末位。', IDENTITY: '简洁。', USER: '同事。' },
     branches: tree,
     recent: hits,
     counts: { project: 9999 },
@@ -232,7 +232,7 @@ test('renderInject：砍行还不够时整段砍 Persona，协议头与脉络永
 
 test('renderInject：默认 CAP 下，脉络 + 5 条 L3 + 常规人格一定进预算', () => {
   const out = renderInject({
-    persona: { SOUL: '先做完，再解释。', IDENTITY: '简短。', USER: '喜欢直接给结论。' },
+    persona: { SOUL: '先交付，再说明。', IDENTITY: '简短。', USER: '喜欢直接给结论。' },
     branches: branches(3, 2),
     recent: recent(5),
     counts: { project: 10000, global: 812, local: 48 },
@@ -266,7 +266,7 @@ test('两个 digest 各自独立：改人格不动记忆 digest，改记忆不�
 });
 
 test('renderPersonaOnly：只有人格段，没有记忆段', () => {
-  const text = renderPersonaOnly({ SOUL: '先做完，再解释。', IDENTITY: '', USER: '' });
+  const text = renderPersonaOnly({ SOUL: '先交付，再说明。', IDENTITY: '', USER: '' });
   assert.ok(text);
   assert.match(text, /## Persona/);
   assert.equal(text.includes('## 项目脉络'), false);

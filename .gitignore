@@ -63,3 +63,6 @@ AGENTS.local.md
 CLAUDE.md
 CLAUDE.local.md
 .dsh/rules/
+
+# 内部痕迹词表：内容本身就是不能公开的东西
+.leak-patterns.txt

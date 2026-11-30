@@ -168,11 +168,11 @@ test('compaction/end → 下一步重发一次且只一次', async () => {
 test('改人格只重发人格段，记忆段不重复', async () => {
   const sid = 's5';
   const { writePersona } = await import('../src/persona/files.js');
-  await writePersona(svc.personaDir, 'SOUL', '先做完，再解释。');
+  await writePersona(svc.personaDir, 'SOUL', '先交付，再说明。');
   svc.setEnabled(true);
   await svc.buildInjection({ sessionId: sid, turn: 1, step: 1 });
 
-  await writePersona(svc.personaDir, 'SOUL', '先做完，再解释。不确定就查文档。');
+  await writePersona(svc.personaDir, 'SOUL', '先交付，再说明。不确定就查文档。');
   svc.markPersonaDirty();
   const out = await svc.buildInjection({ sessionId: sid, turn: 1, step: 2 });
   assert.ok(out);
@@ -459,7 +459,7 @@ test('lint：死指针只报告不改状态；会话指针与自由文本不算�
     layer: 'L3',
     kind: 'tech',
     claim: '自由文本形态的证据也不参与检验',
-    evidence: '用户原话：先做完再解释',
+    evidence: '用户原话：先交付再说明',
     scope: 'project',
     force: true,
   });

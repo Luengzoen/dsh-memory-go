@@ -89,24 +89,34 @@ if ($leaks) {
     Write-Host "  [ok] 阈值与枚举只在 src/const.js" -ForegroundColor Green
 }
 
-# 公开文档与包元数据：不得出现内部称呼与治理规则
-$publicFiles = @('README.md', 'README.en.md', 'plugin/README.zh.md', 'plugin/README.md',
-                 'plugin/package.json', 'plugin/locale/zh.json', 'plugin/locale/en.json')
-# 公开物禁词表：私有称呼、内部规则文件名、治理用语
-$banName = -join ([char[]](0x9E3D, 0x4EEC))
-$leakPatterns = @([regex]::Escape($banName), 'AGENTS\.md', '行为总纲', '铁律')
-$publicLeaks = @()
-foreach ($f in $publicFiles) {
-    $p = Join-Path $root $f
-    if (-not (Test-Path -LiteralPath $p)) { continue }
-    $hits = Select-String -LiteralPath $p -Pattern $leakPatterns -ErrorAction SilentlyContinue
-    foreach ($h in $hits) { $publicLeaks += "  ${f}:$($h.LineNumber)" }
+# 公开树不得出现内部痕迹。
+# 词表不进仓库：它列出的正是不能公开的东西，写进来等于自己泄一次。
+# 词表放 $root\.leak-patterns.txt（.gitignore 已拦），一行一条正则，# 开头为注释。
+$leakList = Join-Path $root '.leak-patterns.txt'
+$leakPatterns = @()
+if (Test-Path -LiteralPath $leakList) {
+    $leakPatterns = @(Get-Content -LiteralPath $leakList |
+        Where-Object { $_.Trim() -ne '' -and -not $_.Trim().StartsWith('#') })
 }
-if ($publicLeaks) {
-    $failures.Add('公开文档出现内部称呼或治理规则')
-    $publicLeaks | ForEach-Object { Write-Host $_ -ForegroundColor Red }
+
+if ($leakPatterns.Count -eq 0) {
+    Write-Host "  [skip] 内部痕迹词表未配置：$leakList" -ForegroundColor Yellow
 } else {
-    Write-Host '  [ok] 公开文档无内部痕迹' -ForegroundColor Green
+    # 只扫已跟踪文件——未跟踪的本机文件（AGENTS.md、词表自身）不公开，不算泄漏。
+    # 上一版用白名单，脚本自己不在名单里就永远查不到自己；git ls-files 没有这个洞。
+    $publicLeaks = @()
+    foreach ($f in (git ls-files)) {
+        $p = Join-Path $root $f
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        $hits = Select-String -LiteralPath $p -Pattern $leakPatterns -ErrorAction SilentlyContinue
+        foreach ($h in $hits) { $publicLeaks += "  ${f}:$($h.LineNumber) $($h.Line.Trim())" }
+    }
+    if ($publicLeaks) {
+        $failures.Add('公开树出现内部痕迹')
+        $publicLeaks | ForEach-Object { Write-Host $_ -ForegroundColor Red }
+    } else {
+        Write-Host '  [ok] 公开树无内部痕迹' -ForegroundColor Green
+    }
 }
 
 # ── 4. 清理临时区 ──────────────────────────────────────────────────────────────
