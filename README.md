@@ -8,7 +8,7 @@
 
 一条记忆 = 一条带证据指针的离散断言。不是文档，不是可以一直往里堆东西的容器。
 
-[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#技术栈)&nbsp;[![Tests](https://img.shields.io/badge/tests-205%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#已知限制)&nbsp;[![Size](https://img.shields.io/badge/install-182%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#技术栈)
+[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#技术栈)&nbsp;[![Tests](https://img.shields.io/badge/tests-211%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#已知限制)&nbsp;[![Size](https://img.shields.io/badge/install-375%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#技术栈)
 
 [中文](README.md) · [English](README.en.md)
 
@@ -73,7 +73,13 @@
 
 ## 安装
 
-装到 DSH 的 profile 里：
+```sh
+dsh plugin --profile <profile> add -w "https://github.com/Luengzoen/dsh-memory-go/releases/latest/download/dsh-memory-go.tgz"
+```
+
+装完重启 DSH，设置页出现「记忆系统」分区。
+
+改源码开发时，把 profile 依赖指到仓库里的 `plugin/` 目录：
 
 ```jsonc
 // ~/.dsh/profiles/<profile>/package.json
@@ -83,8 +89,6 @@
 }
 ```
 
-重启 DSH，设置页出现「记忆系统」分区。
-
 **运行环境**
 
 | 项 | 要求 |
@@ -93,7 +97,6 @@
 | Node | `>= 22.5` |
 | 依赖 | 无 |
 | 构建 | 无 |
-
 ## 快速开始
 
 ```js

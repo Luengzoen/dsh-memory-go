@@ -27,7 +27,7 @@ if (Test-Path -LiteralPath $out) { Remove-Item -Recurse -Force -LiteralPath $out
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 # ── 1. 清单、文案、图标原样带过去 ────────────────────────────────────────────────
-foreach ($item in @('package.json', 'cordis.patch.yml', 'icon.svg', 'README.md', 'README.zh.md')) {
+foreach ($item in @('package.json', 'cordis.patch.yml', 'icon.svg', 'LICENSE', 'README.md', 'README.zh.md')) {
     Copy-Item -LiteralPath (Join-Path $plugin $item) -Destination (Join-Path $out $item) -Force
 }
 Copy-Item -LiteralPath (Join-Path $plugin 'locale') -Destination (Join-Path $out 'locale') -Recurse -Force
@@ -51,20 +51,22 @@ foreach ($d in $dirs) {
 
 # 纯逻辑内部的相对 import 形如 '../const.js' / './schema.js'，在 lib/ 下层级一致，不用改。
 
-# ── 3. 入口改写成自洽形态 ─────────────────────────────────────────────────────
-$entry = Join-Path $out 'lib\index.js'
-$text = Get-Content -LiteralPath (Join-Path $plugin 'lib\index.js') -Raw
-$text = $text.Replace("'../../src/memory.js'", "'./memory.js'")
-$text = $text.Replace("'../../src/log.js'", "'./log.js'")
-$text = $text.Replace("'../../src/const.js'", "'./const.js'")
-$text = $text.Replace("'../../src/persona/files.js'", "'./persona/files.js'")
-$text = $text.Replace('"../../src/persona/files.js"', '"./persona/files.js"')
-
-$leftover = [regex]::Matches($text, '\.\./\.\./src/')
-if ($leftover.Count -gt 0) {
-    throw "入口里还剩 $($leftover.Count) 处 ../../src/ 引用，打包形态不完整"
+# ── 3. Host 面入口与旁路模块搬进 lib/，并把 ../../src/ 改写成 lib/ 内自洽形态 ─────
+foreach ($f in @('index.js', 'browse.js')) {
+    Copy-Item -LiteralPath (Join-Path $plugin "lib\$f") -Destination (Join-Path $out "lib\$f") -Force
 }
-[IO.File]::WriteAllText($entry, $text, [Text.UTF8Encoding]::new($false))
+
+# lib/index.js 与 lib/browse.js 都从开发期的 ../../src/ 取业务代码；发布形态里这些
+# 文件已平铺进 lib/，所以统一把 '../../src/' 前缀换成 './'——路径后缀（memory.js、
+# persona/files.js …）在两种形态下相同，不需要逐个枚举。
+$rewritten = 0
+Get-ChildItem -LiteralPath (Join-Path $out 'lib') -Recurse -Filter *.js -File | ForEach-Object {
+    $text = Get-Content -LiteralPath $_.FullName -Raw
+    if ($text -notmatch '\.\./\.\./src/') { return }
+    $rewritten += [regex]::Matches($text, '\.\./\.\./src/').Count
+    [IO.File]::WriteAllText($_.FullName, $text.Replace('../../src/', './'), [Text.UTF8Encoding]::new($false))
+}
+if ($rewritten -eq 0) { throw '打包形态异常：没有找到任何 ../../src/ 引用，入口可能已不是开发期形态' }
 
 # ── 4. 自检：每个文件都能被 Node 解析，且 lib/ 里没有 ../src/ 残留 ──────────────
 $bad = 0

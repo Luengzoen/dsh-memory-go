@@ -8,7 +8,7 @@
 
 One memory is one discrete claim with an evidence pointer. Not a document. Not a container you keep piling text into.
 
-[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#stack)&nbsp;[![Tests](https://img.shields.io/badge/tests-205%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#known-limits)&nbsp;[![Size](https://img.shields.io/badge/install-182%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#stack)
+[![License](https://img.shields.io/badge/license-MIT-0b7285?style=flat-square&labelColor=1a1b1e)](LICENSE)&nbsp;[![Node](https://img.shields.io/badge/node-%E2%89%A522.5-3b5bdb?style=flat-square&labelColor=1a1b1e)](https://nodejs.org)&nbsp;[![DSH](https://img.shields.io/badge/DSH-%E2%89%A50.2.2--rc.5-6741d9?style=flat-square&labelColor=1a1b1e)](https://github.com/deepseek-ai)&nbsp;[![Dependencies](https://img.shields.io/badge/dependencies-0-2f9e44?style=flat-square&labelColor=1a1b1e)](#stack)&nbsp;[![Tests](https://img.shields.io/badge/tests-211%20passing-2f9e44?style=flat-square&labelColor=1a1b1e)](#known-limits)&nbsp;[![Size](https://img.shields.io/badge/install-375%20KB-f08c00?style=flat-square&labelColor=1a1b1e)](#stack)
 
 [English](README.en.md) · [中文](README.md)
 
@@ -73,6 +73,14 @@ Recall pulls candidates through the FTS5 inverted index, re-ranks by usage / rec
 
 ## Install
 
+```sh
+dsh plugin --profile <profile> add -w "https://github.com/Luengzoen/dsh-memory-go/releases/latest/download/dsh-memory-go.tgz"
+```
+
+Restart DSH. A `Memory` section appears in Settings.
+
+To work on the source, point the profile dependency at the `plugin/` directory in the repository:
+
 ```jsonc
 // ~/.dsh/profiles/<profile>/package.json
 {
@@ -81,15 +89,12 @@ Recall pulls candidates through the FTS5 inverted index, re-ranks by usage / rec
 }
 ```
 
-Restart DSH. A `Memory` section appears in Settings.
-
 | Requirement | Version |
 |---|---|
 | DSH | `>= 0.2.2-rc.5` |
 | Node | `>= 22.5` |
 | Dependencies | none |
 | Build | none |
-
 ## Quick start
 
 ```js
