@@ -1,7 +1,7 @@
 // 全部对外阈值与枚举集中在本文件。
 // 改行为只改这里，不要散落到各模块。
 
-/** 开场注入的 token 硬顶，超出即压缩。 */
+/** 开场注入的 token 硬顶，超出即压缩。只统计记忆部分（协议 + 脉络 + 最近变化 + stats）。 */
 export const CAP = 1200;
 
 /** 注入分段预算：四段之和 = CAP。 */
@@ -18,6 +18,41 @@ export const SEG = {
 
 /** 开场注入里「最近变化」带出的 L3 条数。 */
 export const RECENT_N = 5;
+
+/**
+ * 人格段自己的预算（三份之和），不计入 CAP。
+ *
+ * persona 是人手写的，取不回来，不该和记忆抢同一个额度。独立成账后 CAP 只
+ * 约束记忆部分；人格超出本预算才收紧，且收紧不影响记忆。
+ */
+export const PERSONA_CAP = 360;
+
+/**
+ * 人格收紧档位（单文件 token）。起始档是 `personaMaxTokensEach`，
+ * 三份之和超过 {@link PERSONA_CAP} 时才按本表逐档收紧，取第一个装得下的。
+ *
+ * 没有「整段消失」这一档：人格只截短，不消失——它取不回来。
+ */
+export const PERSONA_LADDER = [150, 120, 90, 60, 40, 24];
+
+/**
+ * L2 摘要文案的降级档位（字符数）。压缩不丢条目：一行仍带摘要、条数与
+ * 待更新标记，只是文案变短，所以排在丢最近变化之前。
+ */
+export const L2_LADDER = [40, 24];
+
+
+/**
+ * 唯一注册进 system prompt 的段：取证顺序。
+ *
+ * order 落在工具段（1000–3100）之后、`TOOLS_SDK`（5000）之前——它是使用工具的
+ * 顺序约定，不是某个工具的说明书。宿主若提供了 `getSectionOrder`，优先按
+ * `TOOLS_SDK` 锚定，避免表本来挪了而这里没跟上。
+ */
+export const PROMPT_POLICY = {
+  name: 'dsh-memory-go:evidence-first',
+  order: 4950,
+};
 
 /** 三层的枚举值。 */
 export const LAYERS = ['L1', 'L2', 'L3'];
@@ -53,11 +88,24 @@ export const LIMIT_MAX = 12;
 /** recall 的 limit 缺省值。 */
 export const LIMIT_DEFAULT = 8;
 
-/** 人格单个文件的注入配额（token），超出截断。 */
+/**
+ * 人格单个文件的起始注入配额（token）。
+ *
+ * 这只是起点：三份之和超过 {@link PERSONA_CAP} 时，`pickPersona` 会沿
+ * {@link PERSONA_LADDER} 往下收到装得下为止。
+ */
 export const PERSONA_SEG = 200;
 
 /** 近似去重阈值：trigram 重合率，达到即判重复。 */
 export const NEAR_DUP_SIM = 0.68;
+
+/**
+ * 清洗时判「同枝两条其实是同一件事」的门槛。
+ *
+ * 比写入侧的 NEAR_DUP_SIM 更严：写入拒绝一条会丢信息，清洗合并两条只是提示，
+ * 但提示太密会淹没真正需要看的东西。
+ */
+export const SUBS_MERGE_MIN = 0.8;
 
 /** 包含度阈值：短句被长句覆盖的比例，达到即判「同一结论的详略」。 */
 export const COVER_DUP_MIN = 0.72;
@@ -137,6 +185,54 @@ export const PERSONA_SUGGEST_MIN = 5;
 
 /** 文件触碰推送：一次最多推几条关联事实。 */
 export const FILE_PUSH_MAX = 6;
+
+/**
+ * 窗口计分：每类工具在「本轮干了多少活」里的权重，单位是整分。
+ *
+ * 用整数而不是小数，是为了避开 `0.1 + 0.1 + 0.1 === 0.30000000000000004` 这类
+ * 累加误差——门槛比较必须精确。对外语义仍是「一个活动点」= 一次写操作。
+ *
+ * 没列进表里的工具一律 0 分：查询（memory_recall / grep 语义上属于读，但
+ * grep 已计入读类）、委派、浏览器动作都不代表本轮留下了东西。
+ */
+export const ACTIVITY_SCORE = {
+  /** 改状态：最可能产生决定与坑。 */
+  write: 100,
+  edit: 100,
+  /** 有副作用，失败即是坑。 */
+  pwsh: 100,
+  bash: 100,
+  /** 输入：读四次约等于写一次。 */
+  read: 25,
+  grep: 25,
+  glob: 25,
+};
+
+/**
+ * 工具执行失败时额外加的分。
+ *
+ * 踩到坑本身就是最该被记下来的一类，所以它不该被活动量门槛挡住：
+ * 一次失败的命令 = 100（调用）+ 100（失败）= 200，单独就够触发。
+ */
+export const ACTIVITY_ERROR_BONUS = 100;
+
+/**
+ * 窗口触发门槛，整分。
+ *
+ * 100 = 「一次写 / 一次命令 / 四次读 / 一次失败」任一成立。
+ * 按「这一轮有没有发生事」筛，不是按时间压低频率：零工具调用的纯对话轮
+ * 没有可记的东西，跳过它是纠正。
+ */
+export const NUDGE_THRESHOLD = 100;
+
+/**
+ * 保底：距上次写入超过这么多轮，无论活动量如何都推一次窗口。
+ *
+ * 防的是「一直零活动、但结论是在对话里得出的」这种轮次被永久静默。
+ * 0 表示关闭保底。
+ */
+export const NUDGE_IDLE_TURNS = 5;
+
 
 /** 记忆库巡检：每页条数缺省值与硬上限。 */
 export const BROWSE_PAGE = 100;

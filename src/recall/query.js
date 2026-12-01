@@ -14,9 +14,59 @@ export function hasCjk(s) {
   return CJK_RE.test(String(s ?? ''));
 }
 
+/** trigram 索引的最小可检索长度：少于 3 个字符建不出 trigram。 */
+export const TRIGRAM_MIN = 3;
+
+/** unicode61 分词器能索引的最短长度（单字母无意义）。 */
+const UNICODE_MIN = 2;
+
+/**
+ * 把 query 切成检索用的词。
+ *
+ * 含 CJK 时按空白与标点切成词，**不是整串**：把「注入 预算 L3 阶梯」当一个短语，
+ * 只在库里恰好有一模一样那句话时才命中，等于让多词查询永远归零。
+ *
+ * 短于索引下限的词（trigram 表里的两字中文、unicode 表里的单字母）交给调用方走
+ * LIKE：索引建不出这么短的词条，查它必然 0 条。
+ *
+ * @param {string} query
+ * @param {number} [minLen] 当前索引表的最短可检索长度
+ * @returns {{terms: string[], short: string[]}} terms 走 FTS；short 只能走 LIKE
+ */
+export function splitTerms(query, minLen = TRIGRAM_MIN) {
+  const text = String(query ?? '').trim();
+  if (text === '') return { terms: [], short: [] };
+  // 按非字母数字（含空白、标点、引号）切；CJK 属于 \p{L}，不会被切断
+  const raw = text
+    .split(/[^\p{L}\p{N}_]+/u)
+    .map((t) => t.trim())
+    .filter((t) => t !== '');
+  /** @type {string[]} */
+  const terms = [];
+  /** @type {string[]} */
+  const short = [];
+  for (const term of raw) {
+    if (Array.from(term).length >= minLen) terms.push(term);
+    else short.push(term);
+  }
+  return { terms, short };
+}
+
+/**
+ * 当前索引表的最短可检索长度。
+ *
+ * @param {'tri'|'unicode'} which
+ * @returns {number}
+ */
+function minLenOf(which) {
+  return which === 'tri' ? TRIGRAM_MIN : UNICODE_MIN;
+}
+
 /**
  * 把 query 转成 FTS5 的 MATCH 串。
- * 含 CJK 时整串作短语（trigram 子串命中）；纯英文按词 AND。
+ *
+ * 每个词各自加引号、用 AND 连接——多词查询要求全部命中，这才符合「收窄」的语义。
+ * 单词时同样加引号当子串，与旧行为一致。
  *
  * @param {string} query
  * @param {'tri'|'unicode'} which
@@ -25,17 +75,12 @@ export function hasCjk(s) {
 export function toMatchExpr(query, which) {
   const text = String(query ?? '').trim();
   if (text === '') return '';
-  if (which === 'tri') {
-    // trigram 不接受裸分隔符：整串加引号，内部双引号翻倍
-    return `"${text.replace(/"/g, '""')}"`;
-  }
-  const terms = text
-    .split(/[^\p{L}\p{N}_]+/u)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 1);
+  const { terms } = splitTerms(query, minLenOf(which));
   if (terms.length === 0) return '';
   return terms.map((t) => `"${t.replace(/"/g, '""')}"`).join(' AND ');
 }
+
+
 
 /**
  * @typedef {object} RecallHit
@@ -149,7 +194,9 @@ export function recallOne(db, q) {
 
   const useTri = hasCjk(query) || Array.from(query).length >= 3;
   const table = useTri ? 'fact_tri' : 'fact_fts';
-  const expr = toMatchExpr(query, useTri ? 'tri' : 'unicode');
+  const which = useTri ? 'tri' : 'unicode';
+  const expr = toMatchExpr(query, which);
+  const { terms, short } = splitTerms(query, minLenOf(which));
 
   if (expr !== '') {
     const kindSql = q.kind ? ' AND f.kind = ?' : '';
@@ -165,18 +212,39 @@ export function recallOne(db, q) {
         ...params,
         CANDIDATES,
       );
-      if (rows.length > 0) return finish(rows);
+      // 多词查询要求全部命中；还有过短的词没参与 FTS 时，交给下方 LIKE 补全再判
+      if (rows.length > 0 && short.length === 0) return finish(rows);
+      if (rows.length > 0 && short.length > 0) {
+        const narrowed = rows.filter((r) =>
+          short.every((s) => String(r.claim ?? '').includes(s)),
+        );
+        if (narrowed.length > 0) return finish(narrowed);
+      }
     } catch {
     }
   }
 
+  // LIKE 兜底：逐词 AND 子串匹配。
+  // 过短的词（两字中文 / 单字符）trigram 建不出索引，只能走这里；
+  // FTS 一条没命中也落到这里，保证「查得到」优先于「查得快」。
   const kindSql = q.kind ? ' AND f.kind = ?' : '';
+  const needles = terms.length > 0 ? [...terms, ...short] : short.length > 0 ? short : [query];
   /** @type {any[]} */
-  const likeParams = [`%${query}%`, ...statusParams, ...layerParams, ...parentParams];
+  const likeParams = [
+    ...needles.map(() => ''),
+    ...statusParams,
+    ...layerParams,
+    ...parentParams,
+  ];
   if (q.kind) likeParams.push(q.kind);
+  const likeSql = needles.map(() => ' AND f.claim LIKE ?').join('');
+  // 前 n 个占位符是 LIKE 模式，参数顺次对应
+  needles.forEach((n, i) => {
+    likeParams[i] = `%${n}%`;
+  });
   const rows = db.all(
     `SELECT f.* FROM fact f
-     WHERE f.claim LIKE ? AND ${statusSql}${layerSql}${parentSql}${kindSql}
+     WHERE 1=1${likeSql} AND ${statusSql}${layerSql}${parentSql}${kindSql}
      ORDER BY f.rowid DESC LIMIT ?`,
     ...likeParams,
     CANDIDATES,

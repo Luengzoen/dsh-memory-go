@@ -32,11 +32,12 @@
 ## 核心特性
 
 - **零依赖** — 运行时 0 个第三方包，0 个原生模块，0 次构建。`node:sqlite` 直接吃进 FTS5。
-- **恒定注入成本** — 开场只给分类、摘要与最近 5 条，总量封顶 1200 token。库长到一万条，简报大小不变。
+- **恒定注入成本** — 开场只给分类、摘要与最近 5 条，记忆部分封顶 1200 token、人格另算 360。库长到一万条，简报大小不变。
 - **中文可检索** — FTS5 trigram 索引，子串匹配，不需要外部分词器，也不需要为 CJK 单独建表。
 - **真相不过期** — 不设条数上限、不淘汰、不按时间衰减。旧结论只会被更新的结论**显式取代**，留痕可查。
 - **进程内单例** — 随 DSH 一起出生、一起退出。没有守护进程，没有 IPC，没有孤儿。
 - **三层树** — 分类 / 摘要 / 事实各管一件事，写入时强制层级校验，结构不会被用歪。
+- **先查再动手** — 系统提示里常驻一段「取证顺序」：要拿既有事实作依据时先 `memory_recall`。命中按指针核对真身，没命中照常往下做，不阻塞也不反复捞。
 
 ## 架构
 
@@ -45,8 +46,9 @@
 │  DSH Host（同一进程）                                         │
 │                                                              │
 │   agent/pre-step ──► inject/render ──► 开场简报（≤1200 tok）  │
+│   systemPrompt  ──► inject/policy ──► 取证顺序（固定策略）    │
 │   memory_* 工具   ──► recall/query ──► 指针（id+claim+proof）  │
-│   /memory 命令    ──► store/*      ──► 写入 / 取代 / 作废      │
+│   memory_manage   ──► store/*      ──► 写入 / 取代 / 作废      │
 │   设置页 RPC      ──► tree / lint  ──► 结构与体检              │
 └──────────────────────────┬───────────────────────────────────┘
                            │  node:sqlite（同步、进程内）
@@ -97,6 +99,52 @@ dsh plugin --profile <profile> add -w "https://github.com/Luengzoen/dsh-memory-g
 | Node | `>= 22.5` |
 | 依赖 | 无 |
 | 构建 | 无 |
+## 怎么用
+
+装好之后不需要学任何命令。**直接跟模型说话**，它会在合适的时机自己读写记忆。
+
+### 让它记
+
+```
+记住：这个项目的发布流程是先跑测试再打 tag
+记一下，客户要求所有接口都返回 UTC 时间
+把刚才讨论出来的三个结论记下来
+```
+
+模型会判断该写成哪一层、放在哪个库，然后调用工具落盘。你会看到一条工具调用和它的结果。
+
+### 让它查
+
+```
+上次我们定的发布流程是什么
+之前踩过的那个 SQLite 锁问题的结论
+这个项目现在有几支记忆，哪支过期了
+```
+
+模型先查记忆再回答。查不到它会直接说查不到，不会编。
+
+### 让它整理
+
+```
+清理一下记忆，把不作数的清掉
+体检一下记忆库，看看有没有失效的引用
+把「部署」这一支的摘要更新一下
+```
+
+「清理」会做两件事：能机械判定的（断掉的指针、挂空了的孤儿、空摘要）直接处理，而且都可逆；需要读懂内容才能定的（结论是否被推翻、两条是否该合并）只列出来给你看，确认后再让它动手。
+
+### 在设置页里看和改
+
+DSH 设置 →「记忆系统」。四个 tab：灵魂 / 身份 / 关于我 / 记忆。前一栏是人设，最后一栏是库本身——能看分类、摘要、每一条事实，能建分类、改摘要。
+
+右上角有「自动注入」开关。关掉之后：开场不再带记忆简报，工具照常可用，数据一条不删。
+
+### 记忆什么时候出现
+
+新会话开场自动带上：六个以内的分类、每个分类下的现状摘要、最近 5 条变化。这之后模型按需查，不会把整库塞进上下文。
+
+想让它每次都看到某些内容，写进人格文件（灵魂 / 身份 / 关于我），那部分每次开场都注入。
+
 ## 快速开始
 
 ```js
@@ -143,9 +191,21 @@ memory_recall({ query: "判重", layer: "L3" })          // 关键词检索
 | `memory_recall` | 按关键词、标签、层级、父节点取回条目 |
 | `memory_snapshot` | 记一个阶段锚点：标签 + git head 与 tree hash |
 | `memory_lint` | 体检：死链、断掉的 `supersedes`、空枝、单叶枝、待更新摘要、可拆分候选 |
+| `memory_clean` | 清洗：机械可判的直接处理（可逆），读懂内容的只列出来 |
+| `memory_manage` | 管理动作：`status` / `tree` / `branch` / `doctor` / `verify` / `export` |
 | `memory_forget` | 作废一条（转 `archived`，留痕可查） |
 | `persona_write` | 写人格文件 `SOUL` / `IDENTITY` / `USER` 的一条规则 |
 
+### `memory_manage` 参数
+
+| `op` | 作用 |
+|---|---|
+| `status` | 条数、分层计数、注入预算、上次快照 |
+| `tree` | 整棵三层树（L1 + L2，不含 L3），带事实条数与「待更新」标记 |
+| `branch` | 某一支下的全部 active 事实，需 `id` |
+| `doctor` | 环境自检：路径解析、库可写、FTS5 可用 |
+| `verify` | 标记为人工确认，需 `id` |
+| `export` | 导出 Markdown 视图到 `.dsh/memory/export/` |
 ### `memory_recall` 参数
 
 | 参数 | 说明 |
@@ -171,20 +231,6 @@ memory_recall({ query: "判重", layer: "L3" })          // 关键词检索
 | `E_SCOPE_KIND` | `state` / `decision` 写到 `global` |
 | `E_NEAR_DUP` | 同层同父下判为重复；确认是新条目就带 `force: true` |
 
-## /memory 命令
-
-```
-/memory status              条数、层级计数、自动注入开关
-/memory tree                当前项目的分类与摘要
-/memory branch <id>         某一支下的全部条目
-/memory recall <关键词>      跨库检索
-/memory snapshot [标签]     手动存档
-/memory lint                运行体检
-/memory imprint <主题>      把一个主题的结论提炼进库
-/memory export              导出 Markdown 到 .dsh/memory/export/
-/memory doctor              环境自检
-/memory verify <id>         标记为人工确认
-```
 
 ## 配置项
 
@@ -193,8 +239,9 @@ memory_recall({ query: "判重", layer: "L3" })          // 关键词检索
 | `enabled` | `true` | 自动注入开关；关掉后工具照常可用，数据不删 |
 | `projectRoot` | `''` | 固定项目根；留空则每个会话按自己的工作目录归到各自的库 |
 | `selectedProject` | `''` | 设置页选中的项目（只影响设置页与无会话上下文的入口） |
-| `injectMaxTokens` | `1200` | 开场注入的 token 上限 |
-| `personaMaxTokensEach` | `200` | 单个人格文件的注入上限 |
+| `injectMaxTokens` | `1200` | 记忆部分的 token 上限（协议 + 脉络 + 最近变化） |
+| `personaMaxTokens` | `360` | 三份人格的合计上限；超出逐档收紧，只截短不消失 |
+| `personaMaxTokensEach` | `200` | 单个人格文件的起始上限 |
 
 ## 设置页
 
@@ -244,8 +291,8 @@ memory_recall({ query: "判重", layer: "L3" })          // 关键词检索
 - 一个 scope 最多 8 个 L1。
 - `memory_recall` 单次最多返回 12 条。
 - 人格单文件 8 KiB。
-- 开场注入总量 1200 token 封顶。
-- `/memory lint` 只检验文件路径形态的 `evidence`。
+- 开场注入：记忆部分 1200 token、人格 360 token，两本账分开算。
+- `memory_lint` 只检验文件路径形态的 `evidence`。
 
 ## 许可
 

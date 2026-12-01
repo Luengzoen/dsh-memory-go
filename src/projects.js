@@ -23,7 +23,8 @@ function keyOf(root) {
 export class ProjectRegistry {
   /**
    * @param {{dshHome?: string, fixedRoot?: string, enabled?: boolean,
-   *          injectMaxTokens?: number, personaMaxTokensEach?: number}} [opts]
+   *          injectMaxTokens?: number, personaMaxTokens?: number,
+   *          personaMaxTokensEach?: number}} [opts]
    *   fixedRoot 非空 = 配置里写死了项目：所有会话都用它，不再按 cwd 解析
    */
   constructor(opts = {}) {
@@ -36,6 +37,7 @@ export class ProjectRegistry {
     this.serviceOptions = {
       enabled: opts.enabled,
       injectMaxTokens: opts.injectMaxTokens,
+      personaMaxTokens: opts.personaMaxTokens,
       personaMaxTokensEach: opts.personaMaxTokensEach,
     };
     /** 设置页默认项目根；「无会话上下文」的请求落在这里 */

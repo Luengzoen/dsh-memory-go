@@ -32,11 +32,12 @@ You state your grounds when you write it, and pull only pointers when you read. 
 ## Highlights
 
 - **Zero dependencies** — 0 runtime packages, 0 native modules, 0 build steps. `node:sqlite` gives FTS5 directly.
-- **Constant injection cost** — the opening brief carries topics, summaries and the 5 most recent facts, capped at 1200 tokens. A ten-thousand-row library produces the same brief size.
+- **Constant injection cost** — the opening brief carries topics, summaries and the 5 most recent facts: 1200 tokens for memory, 360 more for persona. A ten-thousand-row library produces the same brief size.
 - **CJK search built in** — FTS5 trigram indexing with substring matching, no external tokenizer, no separate table for CJK.
 - **Truth does not expire** — no row cap, no eviction, no time decay. An old claim leaves only when a newer one **explicitly supersedes** it, with the trail kept.
 - **In-process singleton** — born and gone with DSH. No daemon, no IPC, no orphans.
 - **Three-layer tree** — topics, summaries and facts each do one job, with layer validation enforced at write time.
+- **Check before acting** — one fixed "evidence first" policy lives in the system prompt: when a step rests on prior facts, call `memory_recall` first. A hit names the pointer to verify; a miss just means carry on — no blocking, no repeated fishing.
 
 ## Architecture
 
@@ -45,8 +46,9 @@ You state your grounds when you write it, and pull only pointers when you read. 
 │  DSH Host (same process)                                     │
 │                                                              │
 │   agent/pre-step ──► inject/render ──► brief (≤1200 tok)     │
+│   systemPrompt   ──► inject/policy ──► evidence-first policy │
 │   memory_* tools ──► recall/query  ──► pointers (id+claim)   │
-│   /memory command ─► store/*       ──► write / supersede     │
+│   memory_manage  ─► store/*       ──► write / supersede     │
 │   settings RPC    ─► tree / lint   ──► structure & audit     │
 └──────────────────────────┬───────────────────────────────────┘
                            │  node:sqlite (sync, in-process)
@@ -95,6 +97,52 @@ To work on the source, point the profile dependency at the `plugin/` directory i
 | Node | `>= 22.5` |
 | Dependencies | none |
 | Build | none |
+## How to use it
+
+Once installed there is nothing to learn. **Just talk to the model** — it reads and writes memory at the right moments.
+
+### Ask it to remember
+
+```
+Remember: this project releases by testing first, then tagging
+Note that the client wants every API to return UTC
+Write down the three conclusions we just reached
+```
+
+The model decides which layer and which scope, then calls the tool. You see a tool call and its result.
+
+### Ask it to look something up
+
+```
+What was the release process we settled on?
+What did we conclude about that SQLite locking problem?
+How many branches does this project have, and which one is stale?
+```
+
+The model checks memory first, then answers. When nothing is there it says so instead of inventing.
+
+### Ask it to tidy up
+
+```
+Clean up memory — drop what no longer holds
+Audit the memory library for broken references
+Refresh the summary of the deployment branch
+```
+
+"Clean up" does two things. What a machine can decide — broken pointers, orphans whose parent is gone, empty summaries — gets handled directly, and every action is reversible. What needs reading the content — whether a claim has been overturned, whether two rows should merge — is only listed for you to confirm.
+
+### Look at it, and edit it, in Settings
+
+DSH Settings → "Memory". Four tabs: Soul / Identity / About me / Memory. The first three are persona; the last is the library itself — browse topics, summaries and every fact, create topics, rewrite summaries.
+
+The "Auto-inject" switch sits on the right of the status row. Turned off: no opening brief, tools keep working, not a single row is removed.
+
+### When memory shows up
+
+A new session opens with at most eight topics, the current summary under each, and the five most recent changes. After that the model looks things up on demand — the whole library never enters context.
+
+Anything you want present every time belongs in a persona file (Soul / Identity / About me); that part is injected at every opening.
+
 ## Quick start
 
 ```js
@@ -141,8 +189,21 @@ At most 8 L1 topics per scope. An L3 may omit `parent`.
 | `memory_recall` | Fetch entries by keyword, tag, layer or parent |
 | `memory_snapshot` | Record a stage anchor: a label plus the git head and tree hash |
 | `memory_lint` | Report dead links, dangling `supersedes`, empty branches, single-leaf branches, stale summaries, promotion candidates |
+| `memory_clean` | Tidy up: mechanical cases are fixed (reversibly), content-dependent ones are only listed |
+| `memory_manage` | Management actions: `status` / `tree` / `branch` / `doctor` / `verify` / `export` |
 | `memory_forget` | Discard a claim (`archived`, kept for audit) |
 | `persona_write` | Write one rule into a persona file: `SOUL` / `IDENTITY` / `USER` |
+
+### `memory_manage` parameters
+
+| `op` | What it does |
+|---|---|
+| `status` | Counts, layer totals, injection budget, last snapshot |
+| `tree` | The whole three-layer tree (L1 + L2, no L3), with fact counts and stale flags |
+| `branch` | Every active fact under one branch; needs `id` |
+| `doctor` | Environment check: path resolution, database writability, FTS5 |
+| `verify` | Mark as human-confirmed; needs `id` |
+| `export` | Write the Markdown view to `.dsh/memory/export/` |
 
 ### `memory_recall` parameters
 
@@ -169,21 +230,6 @@ At most 8 L1 topics per scope. An L3 may omit `parent`.
 | `E_SCOPE_KIND` | `state` / `decision` sent to `global` |
 | `E_NEAR_DUP` | judged duplicate within the same layer and parent; pass `force: true` for a genuinely new entry |
 
-## /memory command
-
-```
-/memory status              counts, layer totals, auto-inject switch
-/memory tree                topics and summaries of this project
-/memory branch <id>         every entry under one branch
-/memory recall <keywords>   search across all three databases
-/memory snapshot [label]    anchor the current stage
-/memory lint                run the audit
-/memory imprint <topic>     distil a topic's conclusions into the library
-/memory export              write Markdown to .dsh/memory/export/
-/memory doctor              environment check
-/memory verify <id>         mark as human-confirmed
-```
-
 ## Configuration
 
 | Key | Default | Meaning |
@@ -191,8 +237,9 @@ At most 8 L1 topics per scope. An L3 may omit `parent`.
 | `enabled` | `true` | Auto-injection on/off; tools keep working and no row is removed |
 | `projectRoot` | `''` | Pin the project root; empty resolves per session from its working directory |
 | `selectedProject` | `''` | Project chosen in Settings (Settings and context-free entry points only) |
-| `injectMaxTokens` | `1200` | Token ceiling for the opening brief |
-| `personaMaxTokensEach` | `200` | Injection ceiling per persona file |
+| `injectMaxTokens` | `1200` | Token ceiling for the memory half (protocol + topics + recent) |
+| `personaMaxTokens` | `360` | Combined ceiling for the three persona files; tightened, never dropped |
+| `personaMaxTokensEach` | `200` | Starting ceiling per persona file |
 
 ## Settings page
 
@@ -243,7 +290,7 @@ Install package **115 KB** (tgz), 390 KB unpacked, of which 364 KB is code.
 - `memory_recall` returns at most 12 entries per call.
 - A persona file is at most 8 KiB.
 - The opening brief is capped at 1,200 tokens.
-- `/memory lint` checks file-path `evidence` pointers only.
+- `memory_lint` checks file-path `evidence` pointers only.
 
 ## Licence
 

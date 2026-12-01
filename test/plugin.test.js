@@ -14,6 +14,14 @@ let box;
 let mod;
 
 /**
+ * 宿主段位表里本插件用得到的两个锚点（取自 dsh-system-prompt 的 SECTION_ORDERS）。
+ *
+ * 只抄这两个：测试要验证的是「按锚点反推，而不是写死数字」，
+ * 抄整张表反而会把测试绑死在宿主的内部顺序上。
+ */
+const SECTION_ORDERS = { TOOL_SUBAGENT: 2800, TOOLS_SDK: 5000 };
+
+/**
  * 造一个最小可用的 ctx：effect / on / inject / tools / commands / logger / settings。
  *
  * @param {object} [opts]
@@ -30,6 +38,8 @@ function fakeCtx(opts = {}) {
   const commands = new Map();
   /** @type {Map<string, Function>} */
   const injections = new Map();
+  /** @type {Map<string, any>} */
+  const promptSections = new Map();
 
   const ctx = {
     logger: { debug() {}, info() {}, warn() {}, error() {} },
@@ -46,6 +56,17 @@ function fakeCtx(opts = {}) {
         const cur = listeners.get(event) ?? [];
         listeners.set(event, cur.filter((f) => f !== handler));
       };
+    },
+    // 与 @deepseek-ai/dsh-system-prompt 同形：section 返回精确 disposer，
+    // 文本为函数时每次装配求值；getSectionOrder 给宿主的段位表。
+    systemPrompt: {
+      section(def) {
+        promptSections.set(def.name, def);
+        return () => promptSections.delete(def.name);
+      },
+      getSectionOrder(name) {
+        return Object.hasOwn(SECTION_ORDERS, name) ? SECTION_ORDERS[name] : undefined;
+      },
     },
     emit(event, ...args) {
       const list = listeners.get(event) ?? [];
@@ -77,12 +98,13 @@ function fakeCtx(opts = {}) {
       for (const fn of list) await fn(...args);
     },
     inject(names, cb) {
-      // 真 cordis：ctx.inject(['webServer'], (hostCtx) => ...) —— 服务在就立刻跑
+      // 真 cordis：ctx.inject([...], (hostCtx) => ...) —— 服务在就立刻跑，
+      // hostCtx 是带这些服务的子上下文。这里只透传夹具里有的那几个服务。
       const host = { ...this };
       for (const n of names) {
-        if (n === 'webServer') {
-          host.webServer = this.webServer;
-        }
+        if (n === 'webServer') host.webServer = this.webServer;
+        if (n === 'commands') host.commands = this.commands;
+        if (n === 'tools') host.tools = this.tools;
       }
       const dispose = cb?.(host);
       if (typeof dispose === 'function') cleanups.push(dispose);
@@ -120,6 +142,7 @@ function fakeCtx(opts = {}) {
     __tools: tools,
     __commands: commands,
     __injections: injections,
+    __promptSections: promptSections,
     __cleanups: cleanups,
   };
   /** @type {any[]} */
@@ -138,7 +161,7 @@ after(() => {
   box?.cleanup();
 });
 
-test('apply：打开三个库、注册五个工具与 /memory 命令、挂上 webServer 路由', async () => {
+test('apply：打开三个库、注册八个工具、挂上 webServer 路由、不注册斜杠命令', async () => {
   const ctx = fakeCtx();
   mod.apply(ctx, {
     enabled: true,
@@ -153,19 +176,21 @@ test('apply：打开三个库、注册五个工具与 /memory 命令、挂上 we
   assert.ok(svc, '服务实例存在');
   assert.equal(svc.ready, true, svc.lastError);
 
-  // 七个工具：五个记忆 + 一个采纳确认 + 一个人格写入
+  // 八个工具：写 / 召回 / 采纳 / 快照 / 体检 / 清洗 / 管理 / 作废 + 人格写入
   for (const name of [
     'memory_write',
     'memory_recall',
     'memory_confirm',
     'memory_snapshot',
     'memory_lint',
+    'memory_clean',
+    'memory_manage',
     'memory_forget',
     'persona_write',
   ]) {
     assert.ok(ctx.__tools.has(name), `缺工具 ${name}`);
   }
-  assert.equal(ctx.__tools.size, 7, '不多不少七个');
+  assert.equal(ctx.__tools.size, 9, '不多不少九个');
 
   // 每个工具都有描述、参数、output.schema、execute
   for (const [name, def] of ctx.__tools) {
@@ -177,10 +202,12 @@ test('apply：打开三个库、注册五个工具与 /memory 命令、挂上 we
     assert.equal(typeof def.execute, 'function');
   }
 
-  // 命令
-  assert.ok(ctx.__commands.has('memory'));
-  const cmd = ctx.__commands.get('memory');
-  assert.equal(typeof cmd.handler, 'function');
+  // 不注册任何斜杠命令。
+  //
+  // 命令结果走 CommandRow，但不产生会话节点 → conversationPhase() 恒判 blank
+  // → 客户端的 HeroShell（「探索未至之境」）永远不让位，结果被压在底下看不见。
+  // 宿主也不支持按会话状态条件显示命令。所以能力全部走工具。
+  assert.equal(ctx.__commands.size, 0, '不许注册斜杠命令');
 
   // webServer 路由：设置页 RPC + 「记忆」tab 的变更流
   assert.equal(ctx.__routes.length, 2);
@@ -579,33 +606,50 @@ test('RPC：status / setEnabled / persona.write / facts.list 全通', async () =
   for (const fn of ctx.__cleanups) fn();
 });
 
-test('/memory 六个子命令都有回应（命令与工具一一对应）', async () => {
+test('★ memory_manage 六个 op 都有回应，未知 op 报 E_SHAPE', async () => {
   const ctx = fakeCtx();
   mod.apply(ctx, { dshHome: join(box.dshHome, 'cmd-home'), projectRoot: join(box.projectRoot, 'cmd-proj') });
   await new Promise((r) => setTimeout(r, 150));
 
-  const cmd = ctx.__commands.get('memory');
+  const tool = ctx.__tools.get('memory_manage');
   const svc = mod.getService();
-  svc.write({ layer: 'L1', claim: '命令测试', scope: 'project' });
-  svc.write({ layer: 'L3', kind: 'state', claim: '命令要能列出状态', evidence: 'docs/x.md', scope: 'project' });
+  const l1 = svc.write({ layer: 'L1', claim: '管理测试', scope: 'project' });
+  svc.write({ layer: 'L3', parent: l1.id, kind: 'state', claim: '管理要能列出状态', evidence: 'docs/x.md', scope: 'project' });
 
-  const cases = [
-    ['', 'success'],
-    ['status', 'success'],
-    ['recall 命令', 'success'],
-    ['snapshot', 'success'],
-    ['lint', 'success'],
-    ['imprint 主题', 'success'],
-    ['export', 'success'],
-    ['doctor', 'success'],
-    ['nonsense', 'error'],
-  ];
-  for (const [raw, kind] of cases) {
-    const out = await cmd.handler({ rawInput: raw, agent: {}, signal: { aborted: false } });
-    assert.equal(out.kind, kind, `/${raw} → ${out.text}`);
-    assert.equal(typeof out.text, 'string');
-    assert.ok(out.text.length > 0);
-  }
+  const run = async (args) => JSON.parse(await tool.execute(args, { agent: { session: { id: 'sess-manage' } } }));
+
+  // status / tree 自带 ok；doctor / export 的返回形状不同，各自断言
+  const status = await run({ op: 'status' });
+  assert.equal(status.ok, true, JSON.stringify(status).slice(0, 200));
+  assert.equal(typeof status.layers, 'object');
+  assert.ok(status.nudge === null || typeof status.nudge === 'object', 'status 带窗口遥测');
+
+  const tree = await run({ op: 'tree' });
+  assert.equal(tree.ok, true, JSON.stringify(tree).slice(0, 200));
+  assert.ok(Array.isArray(tree.branches));
+
+  // doctor 的返回是环境自检报告本体，没有 ok 字段
+  const doctor = await run({ op: 'doctor' });
+  assert.equal(doctor.ready, true, JSON.stringify(doctor).slice(0, 200));
+  assert.equal(doctor.fts5.ok, true);
+
+  const exported = await run({ op: 'export' });
+  assert.equal(exported.ok, true, JSON.stringify(exported).slice(0, 200));
+
+  // branch 与 verify 需要 id
+  const branch = await run({ op: 'branch', id: l1.id });
+  assert.equal(branch.ok, true, JSON.stringify(branch).slice(0, 200));
+  assert.ok(Array.isArray(branch.facts));
+
+  const noId = await run({ op: 'branch' });
+  assert.equal(noId.ok, false);
+  assert.equal(noId.code, 'E_SHAPE');
+
+  // 未知 op 明确报错，不静默
+  const bad = await run({ op: 'nonsense' });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.code, 'E_SHAPE');
+  assert.match(bad.hint, /status/, '要告诉调用方有哪些可选');
 
   for (const fn of ctx.__cleanups) fn();
 });
@@ -765,7 +809,7 @@ test('★ 未 inject 的服务经 ctx.get 取得，解析链不被属性访问�
   for (const fn of ctx.__cleanups) fn();
 });
 
-test('★ 闭环窗口：SessionEvent 的 data 形状被正确读取', async () => {
+test('★ 闭环窗口：按活动分放行，标题不带分值', async () => {
   const ctx = fakeCtx();
   mod.apply(ctx, { dshHome: join(box.dshHome, 'nudge-home'), projectRoot: join(box.projectRoot, 'nudge-proj') });
   await new Promise((r) => setTimeout(r, 200));
@@ -776,32 +820,50 @@ test('★ 闭环窗口：SessionEvent 的 data 形状被正确读取', async () 
   const steered = [];
   const agent = { session: { id: 'sess-nudge' }, steer: (m) => steered.push(m) };
 
-  // 真实的 SessionEvent 形状：{type, seq, time, data}，turn 不在事件上
+  // 真实的 SessionEvent 形状：{type, seq, time, data}；tool/call 不带 turn
   const ev = (type, data) => ({ type, seq: 1, time: Date.now(), data });
-  ctx.emit('session/event', agent.session, ev('turn/start', { turn: 1 }));
 
-  // 有实质操作时窗口里会带上次数
+  // ── turn 1：4 次 edit = 4×100 分，过门槛 ──────────────────────────────────
+  ctx.emit('session/event', agent.session, ev('turn/start', { turn: 1 }));
   for (let i = 0; i < 4; i += 1) {
     ctx.emit('session/event', agent.session, ev('tool/call', { name: 'edit', callId: `c${i}` }));
   }
-
   await ctx.emitAsync('agent/turn-stopping', { agent, turn: 1, signal: { aborted: false } });
 
-  assert.equal(steered.length, 1, '每轮结束都要给一次判断窗口');
+  assert.equal(steered.length, 1, '有实质操作就要给窗口');
   assert.equal(steered[0].source.segment, 'wrap-up');
   assert.match(steered[0].content[0].text, /本轮收尾/);
-  assert.match(steered[0].content[0].text, /4 次实质操作/);
+  // 分值不能漏进人类可读文案：写一次 = 100 分，写成「100 次实质操作」是假话
+  assert.doesNotMatch(steered[0].content[0].text, /次实质操作/);
+  assert.match(steered[0].content[0].text, /turn 1/);
 
-  // 同一个 turn 不重复给
+  // ── 同一个 turn 不重复给 ──────────────────────────────────────────────────
   await ctx.emitAsync('agent/turn-stopping', { agent, turn: 1, signal: { aborted: false } });
   assert.equal(steered.length, 1, '同一个 turn 不许重复给窗口');
 
-  // 零操作的轮次照样给窗口：判断权在模型，不在计数
+  // ── turn 2：只有 1 次 read = 25 分，没过门槛，也没到保底轮次 → 静默 ──────
   ctx.emit('session/event', agent.session, ev('turn/start', { turn: 2 }));
   ctx.emit('session/event', agent.session, ev('tool/call', { name: 'read', callId: 'r1' }));
   await ctx.emitAsync('agent/turn-stopping', { agent, turn: 2, signal: { aborted: false } });
-  assert.equal(steered.length, 2, '只有读操作的轮次也要给窗口');
-  assert.doesNotMatch(steered[1].content[0].text, /次实质操作/, '零实质操作时不该在标题里编次数');
+  assert.equal(steered.length, 1, '低活动轮次不该打扰');
+
+  // ── turn 3：一次失败的命令 = 100 + 100 = 200 分 → 过门槛 ─────────────────
+  ctx.emit('session/event', agent.session, ev('turn/start', { turn: 3 }));
+  ctx.emit('session/event', agent.session, ev('tool/call', { name: 'pwsh', callId: 'p1' }));
+  ctx.emit('session/event', agent.session, ev('tool/result', {
+    turn: 3,
+    message: { isError: true, source: { kind: 'tool', callId: 'p1' } },
+  }));
+  await ctx.emitAsync('agent/turn-stopping', { agent, turn: 3, signal: { aborted: false } });
+  assert.equal(steered.length, 2, '踩到坑本身就值得记，活动分不够也要放行');
+
+  // ── turn 4：读了 4 次 = 100 分，正好到门槛 ───────────────────────────────
+  ctx.emit('session/event', agent.session, ev('turn/start', { turn: 4 }));
+  for (let i = 0; i < 4; i += 1) {
+    ctx.emit('session/event', agent.session, ev('tool/call', { name: 'read', callId: `rr${i}` }));
+  }
+  await ctx.emitAsync('agent/turn-stopping', { agent, turn: 4, signal: { aborted: false } });
+  assert.equal(steered.length, 3, '读四次折算成一件实事，够门槛');
 
   for (const fn of ctx.__cleanups) fn();
 });
@@ -953,6 +1015,67 @@ test('★ RPC：tree.list / tree.branch / tree.create / tree.updateSummary', asy
   const ghost = await call('tree.updateSummary', { id: 'm-nothing', claim: '不许' });
   assert.equal(ghost.ok, false);
   assert.equal(ghost.code, 'E_NOT_FOUND');
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('★ 系统提示：只注册一段取证顺序，文本不含任何记忆条目', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'policy-home'), projectRoot: join(box.projectRoot, 'policy-proj') });
+  await new Promise((r) => setTimeout(r, 150));
+
+  // 不多不少一段：段数一旦变多，就是记忆内容漏进了系统提示
+  assert.equal(ctx.__promptSections.size, 1, '只许注册一段');
+  const [name, def] = [...ctx.__promptSections][0];
+  assert.equal(name, 'dsh-memory-go:evidence-first');
+  assert.equal(typeof def.text, 'function', '文本要按装配求值，开关才能即时生效');
+
+  const text = def.text({});
+  assert.match(text, /memory_recall/, '必须点名工具');
+  assert.match(text, /没命中|未命中/, '必须写明捞不到也往下走');
+
+  // order 按宿主锚点反推（TOOLS_SDK - 50），不是写死的数字
+  assert.equal(def.order, SECTION_ORDERS.TOOLS_SDK - 50);
+
+  // 写一条记忆后，段落文本不得跟着变——条目内容永不进系统提示
+  const svc = mod.getService();
+  const l1 = svc.write({ layer: 'L1', claim: '取证', scope: 'project' });
+  const l2 = svc.write({ layer: 'L2', parent: l1.id, kind: 'state', claim: '先查再动手', scope: 'project' });
+  svc.write({
+    layer: 'L3', parent: l2.id, kind: 'decision',
+    claim: '这句绝不该出现在系统提示里', evidence: 'x.md', scope: 'project',
+  });
+  assert.equal(def.text({}), text, '系统提示段必须与库内容无关');
+  assert.equal(text.includes('这句绝不该出现在系统提示里'), false);
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('★ 系统提示：关掉自动注入后段文本为空，重开即恢复', async () => {
+  const ctx = fakeCtx();
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'policy-off-home'), projectRoot: join(box.projectRoot, 'policy-off-proj') });
+  await new Promise((r) => setTimeout(r, 150));
+
+  const def = ctx.__promptSections.get('dsh-memory-go:evidence-first');
+  assert.ok(def.text({}).length > 0, '默认开，段文本非空');
+
+  mod.getService().setEnabled(false);
+  assert.equal(def.text({}), '', '关掉后必须整段消失');
+
+  mod.getService().setEnabled(true);
+  assert.ok(def.text({}).length > 0, '重开必须立刻恢复');
+
+  for (const fn of ctx.__cleanups) fn();
+});
+
+test('★ 系统提示：宿主没提供 TOOLS_SDK 锚点时退回常量段位', async () => {
+  const ctx = fakeCtx();
+  ctx.systemPrompt.getSectionOrder = () => undefined;
+  mod.apply(ctx, { dshHome: join(box.dshHome, 'policy-fallback-home'), projectRoot: join(box.projectRoot, 'policy-fallback-proj') });
+
+  const def = ctx.__promptSections.get('dsh-memory-go:evidence-first');
+  assert.ok(Number.isFinite(def.order), 'order 必须是有限数，否则宿主 section() 直接抛');
+  assert.ok(def.order > SECTION_ORDERS.TOOL_SUBAGENT, '退回值仍要落在工具段之后');
 
   for (const fn of ctx.__cleanups) fn();
 });

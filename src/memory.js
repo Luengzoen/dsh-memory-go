@@ -8,8 +8,11 @@ import {
   CAP,
   LAYERS,
   LIMIT_MAX,
+  PERSONA_CAP,
   PERSONA_SEG,
   RECENT_N,
+  NUDGE_IDLE_TURNS,
+  NUDGE_THRESHOLD,
   SUPERSEDED_WINDOW_DAYS,
 } from './const.js';
 import * as log from './log.js';
@@ -26,6 +29,7 @@ import {
 import { checkLimit, recallScoped } from './recall/query.js';
 import { ageDays, nowIso } from './score/rank.js';
 import { openDb, probeFts5 } from './store/db.js';
+import { clean as cleanDb } from './store/clean.js';
 import { exportFacts } from './store/export.js';
 import { dbFileNameOf } from './store/watch.js';
 import {
@@ -105,6 +109,7 @@ export class MemoryService {
    * @param {boolean} [opts.enabled]
    * @param {number} [opts.cap]
    * @param {number} [opts.injectMaxTokens]
+   * @param {number} [opts.personaMaxTokens]
    * @param {number} [opts.personaMaxTokensEach]
    */
   constructor(opts = {}) {
@@ -118,6 +123,8 @@ export class MemoryService {
     this.personaDir = resolvePersonaDir(this.dshHome);
     this.enabled = opts.enabled !== false;
     this.cap = opts.injectMaxTokens || opts.cap || CAP;
+    // 人格单独记账：它取不回来，不该和记忆争同一个额度
+    this.personaCap = opts.personaMaxTokens || opts.personaCap || PERSONA_CAP;
     this.personaMaxEach = opts.personaMaxTokensEach || PERSONA_SEG;
 
     /** @type {{global: import('./store/db.js').MemoryDb|null, project: import('./store/db.js').MemoryDb|null, local: import('./store/db.js').MemoryDb|null}} */
@@ -440,6 +447,31 @@ export class MemoryService {
     this.recallCache.clear();
   }
 
+  /**
+   * 记忆清洗：只动本项目库。
+   *
+   * 机械判定能定的部分直接处理（全部可逆：归档、改挂、修悬挂指针），
+   * 需要读懂语义的部分作为候选返回，由调用方（模型或人）决定。
+   *
+   * @returns {{ok: boolean, report?: import('./store/clean.js').CleanReport, message?: string}}
+   */
+  clean() {
+    if (!this.ready) return { ok: false, message: this.lastError || '库没打开' };
+    const db = this.db('project');
+    if (!db || db.closed) return { ok: false, message: 'project 库没打开' };
+    // 别的库只用来判断「evidence 引用的 m-xxxx 是否真的存在」：
+    // project 条目引用 global 判据是允许的，不能当成坏引用。
+    const peers = ['global', 'local']
+      .map((s) => this.db(/** @type {any} */ (s)))
+      .filter((p) => p && !p.closed);
+    const report = cleanDb(db, { scope: 'project', projectRoot: this.projectRoot, peers });
+    if (report.actions.length > 0) {
+      this.notify('project', 'fact', 'update');
+      this.recallCache.clear();
+    }
+    return { ok: true, report };
+  }
+
   /** 显式作废（→ archived）。 */
   forget(id, reason) {
     for (const scope of /** @type {const} */ (['project', 'global', 'local'])) {
@@ -691,6 +723,7 @@ export class MemoryService {
       layers: layout.layers,
       supersededRecent: this.supersededRecent(),
       cap: this.cap,
+      personaCap: this.personaCap,
       recentN: RECENT_N,
       personaMaxEach: this.personaMaxEach,
       lastWriteAgeDays: this.lastWriteAgeDays(),
@@ -720,9 +753,11 @@ export class MemoryService {
       kind: 'full',
       text: rendered.text,
       tokens: rendered.tokens,
+      memoryTokens: rendered.memoryTokens,
+      personaTokens: rendered.personaTokens,
       keptFacts: rendered.keptFacts,
       droppedFacts: rendered.droppedFacts,
-      droppedPersona: rendered.droppedPersona,
+      thin: rendered.thin,
       totalActive: layout.totalActive,
       memoryDigest: st.memorySegDigest,
       personaDigest: pDigest,
@@ -917,6 +952,8 @@ export class MemoryService {
         lastWriteAt: 0,
         /** 本会话已给出过的窗口次数 */
         nudgeCount: 0,
+        /** 跳过的次数，按 reason 分组；用于看门槛是否过严 */
+        nudgeSkipped: /** @type {Record<string, number>} */ ({}),
         /** 上次窗口发生在哪个 turn；同 turn 不重复给 */
         nudgedTurn: 0,
         /** 已推送过关联事实的文件路径，避免同一文件重复推 */
@@ -971,6 +1008,7 @@ export class MemoryService {
         layers: layout.layers,
         supersededRecent: this.supersededRecent(),
         cap: this.cap,
+        personaCap: this.personaCap,
         recentN: RECENT_N,
         personaMaxEach: this.personaMaxEach,
       });
@@ -981,6 +1019,9 @@ export class MemoryService {
         text: rendered.text,
         keptFacts: rendered.keptFacts,
         droppedFacts: rendered.droppedFacts,
+        thin: rendered.thin,
+        personaEach: rendered.personaEach,
+        truncatedPersona: rendered.truncatedPersona,
       };
     } catch {
       // 渲染失败时 injectPreview 保持零值
@@ -999,6 +1040,7 @@ export class MemoryService {
       personaText,
       inject: injectPreview,
       cap: this.cap,
+      personaCap: this.personaCap,
       recentN: RECENT_N,
       limitMax: LIMIT_MAX,
       snapshot: snap.latest
@@ -1138,19 +1180,40 @@ export class MemoryService {
   /**
    * 闭环窗口：这个 turn 要不要派发一次「整理 + 记」的判断窗口。
    *
-   * 每轮结束都派发；同一 turn 只派发一次（turn-stopping 可能被重试触发两次）。
+   * 四道判定，全部要过才给窗口：
+   *   1. 同一 turn 只派发一次（turn-stopping 可能被重试触发两次）
+   *   2. 本轮已经 memory_write 过 → 不推（写过了不用再提醒）
+   *   3. 活动分 ≥ {@link NUDGE_THRESHOLD} → 推
+   *   4. 距上次写入 ≥ {@link NUDGE_IDLE_TURNS} 轮 → 推（保底，防长期静默）
+   *
+   * 第 3 条是**按事实筛**，不是按时间压：零工具调用的纯对话轮本来就没东西可记，
+   * 跳过它是纠正。不要和已经删掉的会话上限 / 写入冷却归为一类——那几个按时间
+   * 压制窗口，与「该记就记」的语义相反，删得对。
    *
    * @param {string} sessionId
    * @param {number} turn
-   * @param {number} [activity] 本 turn 的实质工具调用数，仅用于窗口文案
+   * @param {number} [activity] 本 turn 的活动分（整数）
+   * @param {{wroteThisTurn?: boolean, lastWriteTurn?: number}} [ctx] 由插件侧传入
    * @returns {{nudge: boolean, reason: string}}
    */
-  shouldNudge(sessionId, turn, activity = 0) {
+  shouldNudge(sessionId, turn, activity = 0, ctx = {}) {
     if (!this.enabled || !this.ready) return { nudge: false, reason: 'disabled' };
     const st = this.sessionState(sessionId);
     if (st.nudgedTurn === turn) return { nudge: false, reason: 'already-nudged-this-turn' };
-    void activity;
-    return { nudge: true, reason: 'due' };
+    if (ctx.wroteThisTurn === true) return { nudge: false, reason: 'wrote-this-turn' };
+
+    if (activity >= NUDGE_THRESHOLD) return { nudge: true, reason: 'activity' };
+
+    // 保底：多久没写过了。没写过（0）也按「一直没写」算。
+    if (NUDGE_IDLE_TURNS > 0) {
+      const last = Number.isFinite(ctx.lastWriteTurn) ? ctx.lastWriteTurn : 0;
+      const idle = turn - last;
+      if (last === 0 ? turn >= NUDGE_IDLE_TURNS : idle >= NUDGE_IDLE_TURNS) {
+        return { nudge: true, reason: 'idle' };
+      }
+    }
+
+    return { nudge: false, reason: 'low-activity' };
   }
 
   /**
@@ -1163,6 +1226,18 @@ export class MemoryService {
     const st = this.sessionState(sessionId);
     st.nudgeCount += 1;
     st.nudgedTurn = turn;
+  }
+
+  /**
+   * 记一次窗口被跳过及原因，供遥测看门槛是否过严。
+   *
+   * @param {string} sessionId
+   * @param {string} reason
+   */
+  markNudgeSkipped(sessionId, reason) {
+    const st = this.sessionState(sessionId);
+    const key = String(reason ?? 'unknown');
+    st.nudgeSkipped[key] = (st.nudgeSkipped[key] ?? 0) + 1;
   }
 
   /**

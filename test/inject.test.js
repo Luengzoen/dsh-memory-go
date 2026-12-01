@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { CAP, PERSONA_SEG, RECENT_N, SEG } from '../src/const.js';
+import { CAP, PERSONA_CAP, PERSONA_SEG, RECENT_N, SEG } from '../src/const.js';
 import {
   estimateTokens,
   factLine,
@@ -211,23 +211,44 @@ test('renderInject：超预算时从最旧的丢 L3，并写明还有几条', ()
   if (kept.length > 0) assert.ok(kept[0].includes('m-0000'), '第一行留着最高分那条');
 });
 
-test('renderInject：砍行还不够时整段砍 Persona，协议头与脉络永不砍', () => {
+test('★ 人格永不整段消失：超预算只截短，记忆该丢的照旧丢', () => {
   const bigPersona = { SOUL: '灵'.repeat(500), IDENTITY: '份'.repeat(500), USER: '关'.repeat(500) };
-  const base = renderInject({ branches: [], recent: [], counts: {} }).tokens;
+  const base = renderInject({ branches: [], recent: [], counts: {} });
   const out = renderInject({
     persona: bigPersona,
     branches: branches(2, 1),
     recent: recent(12),
     counts: {},
-    cap: base + 20,
+    cap: base.memoryTokens + 20,
   });
-  assert.equal(out.droppedPersona, true);
-  assert.equal(out.text.includes('## Persona'), false, 'Persona 段整段消失');
+
+  // 人格段必须在，且被截短到它自己的预算之内
+  assert.match(out.text, /## Persona/, '人格段不许整段消失——它取不回来');
+  assert.equal(out.droppedPersona, false);
+  assert.ok(out.personaTokens <= PERSONA_CAP, `人格 ${out.personaTokens} tok 超过自己的预算 ${PERSONA_CAP}`);
+  assert.ok(out.truncatedPersona.length > 0, '超预算必须真的截短');
+
+  // 协议头与脉络永不砍
   assert.match(out.text, /Memory context/, '协议头还在');
   assert.match(out.text, /## 项目脉络/, '脉络还在');
   assert.match(out.text, /## Using memory/, '协议头还在');
-  assert.equal(out.keptFacts, 0, '记忆行也被砍光');
-  assert.ok(out.tokens <= base + 20, `tokens=${out.tokens}`);
+
+  // CAP 只约束记忆部分
+  assert.ok(out.memoryTokens <= base.memoryTokens + 20, `记忆段 ${out.memoryTokens} 超预算`);
+});
+
+test('★ 人格预算与记忆预算互不侵占', () => {
+  const persona = { SOUL: '灵'.repeat(500), IDENTITY: '份'.repeat(500), USER: '关'.repeat(500) };
+  const base = { branches: branches(2, 1), recent: recent(12), counts: {} };
+
+  const without = renderInject({ ...base, persona: {} });
+  const withBig = renderInject({ ...base, persona });
+
+  // 同一条记忆，人格塞多大都不该改变记忆段的取舍
+  assert.equal(withBig.keptFacts, without.keptFacts, '人格变大不许挤掉记忆行');
+  assert.equal(withBig.treeLines, without.treeLines, '人格变大不许压掉脉络行');
+  assert.ok(withBig.memoryTokens <= CAP);
+  assert.ok(withBig.personaTokens <= PERSONA_CAP);
 });
 
 test('renderInject：默认 CAP 下，脉络 + 5 条 L3 + 常规人格一定进预算', () => {

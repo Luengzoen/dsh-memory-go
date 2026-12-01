@@ -8,7 +8,7 @@ import { after, before, test } from 'node:test';
 import { makeSandbox, track } from './_sandbox.js';
 import { openDb } from '../src/store/db.js';
 import { write } from '../src/store/fact.js';
-import { checkLimit, hasCjk, recallOne, recallScoped, toMatchExpr } from '../src/recall/query.js';
+import { checkLimit, hasCjk, recallOne, recallScoped, splitTerms, toMatchExpr } from '../src/recall/query.js';
 
 /** @type {ReturnType<typeof makeSandbox>} */
 let box;
@@ -60,11 +60,33 @@ test('hasCjk 认中日韩，不认 ASCII', () => {
   assert.equal(hasCjk('中文 mixed'), true);
 });
 
-test('toMatchExpr：trigram 走短语，unicode 走 AND 分词', () => {
+test('toMatchExpr：按词切分后各自加引号，多词用 AND', () => {
+  // 单词：整串加引号当子串
   assert.equal(toMatchExpr('中文子串', 'tri'), '"中文子串"');
-  assert.equal(toMatchExpr('a"b', 'tri'), '"a""b"');
+  // 多词且都够 trigram 下限（3 字）：逐词 AND，不是整串短语
   assert.equal(toMatchExpr('bundle reload', 'unicode'), '"bundle" AND "reload"');
+  assert.equal(toMatchExpr('检索召回 预设兼容', 'tri'), '"检索召回" AND "预设兼容"');
+  // 含过短词时只取够长的那些（两字中文在 trigram 表里建不出索引）
+  assert.equal(toMatchExpr('注入 预算 检索召回', 'tri'), '"检索召回"');
   assert.equal(toMatchExpr('', 'unicode'), '');
+  // 全部过短 → 空串，调用方转 LIKE
+  assert.equal(toMatchExpr('预算 注入', 'tri'), '');
+});
+
+test('★ splitTerms：多词中文切成词，过短的进 short 走 LIKE', () => {
+  const a = splitTerms('注入 预算 检索召回', 3);
+  assert.deepEqual(a.terms, ['检索召回']);
+  assert.deepEqual(a.short, ['注入', '预算']);
+
+  const b = splitTerms('bundle reload', 3);
+  assert.deepEqual(b.terms, ['bundle', 'reload']);
+  assert.deepEqual(b.short, []);
+
+  // unicode 表的下限是 2，两字母英文可用
+  const c = splitTerms('go ui', 2);
+  assert.deepEqual(c.terms, ['go', 'ui']);
+
+  assert.deepEqual(splitTerms('   '), { terms: [], short: [] });
 });
 
 test('subject 精确命中：直接返回，不做全文检索', () => {
@@ -90,6 +112,31 @@ test('中文 trigram：两字以上的子串能命中', () => {
 test('中文短查询（<3 字）走 LIKE 兜底仍能命中', () => {
   const r = recallOne(db, { scope: 'project', query: '重启', limit: 8 });
   assert.ok(r.hits.length >= 1, '两字中文应通过兜底命中');
+});
+
+test('★ 多词中文 query：空格分隔要能命中，不能整串归零', () => {
+  // 回归：曾经整串当 trigram 短语，多词查询永远 0 条
+  const one = recallOne(db, { scope: 'project', query: '注入', limit: 8 });
+  const two = recallOne(db, { scope: 'project', query: 'user-role', limit: 8 });
+  assert.ok(one.hits.length >= 1, '单词「注入」应命中');
+  assert.ok(two.hits.length >= 1, '单词「user-role」应命中');
+
+  const both = recallOne(db, { scope: 'project', query: '注入 user-role', limit: 8 });
+  assert.ok(both.hits.length >= 1, '多词应命中同时含两词的条目');
+  // AND 语义：结果里每条都必须同时含两个词
+  for (const h of both.hits) {
+    assert.ok(h.claim.includes('注入') && h.claim.includes('user-role'), `不该命中 ${h.claim}`);
+  }
+
+  // 全过短的词也要能查（两字中文在 trigram 表建不出索引，必须落到 LIKE）
+  const shortOnly = recallOne(db, { scope: 'project', query: '重启 包', limit: 8 });
+  for (const h of shortOnly.hits) {
+    assert.ok(h.claim.includes('重启') && h.claim.includes('包'), `不该命中 ${h.claim}`);
+  }
+
+  // 无交集的两个词 → 0 条，不能退化成 OR
+  const none = recallOne(db, { scope: 'project', query: '注入 预设兼容', limit: 8 });
+  assert.equal(none.hits.length, 0, '两个不相干的词必须 0 条，AND 不是 OR');
 });
 
 test('英文 unicode61：按词 AND，不误命中无关条目', () => {

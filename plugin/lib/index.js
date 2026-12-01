@@ -1,7 +1,11 @@
 /**
  * dsh-memory-go · Host 面：Cordis 接线、五个 memory_* 工具与 /memory 命令、
  * 开场简报注入、compaction 重订阅、设置页 RPC；业务逻辑在 ../../src。
- * 运行时只 import 相对路径与 node:*，不注册 ctx.systemPrompt.section。
+ * 运行时只 import 相对路径与 node:*。
+ *
+ * 系统提示只注册一段固定策略（取证顺序，见 src/inject/policy.js）：
+ * 它说明「什么时候该查记忆」，不携带任何记忆条目内容。记忆与人格仍然只走
+ * agent/pre-step 的 user-role 简报。
  */
 
 import { randomUUID } from 'node:crypto';
@@ -13,7 +17,16 @@ import * as personaFiles from '../../src/persona/files.js';
 import { pickWorkspaceProject, resolveProjectRoot } from '../../src/paths/resolve.js';
 import { readSelection, writeSelection } from '../../src/paths/selection.js';
 import { ProjectRegistry } from '../../src/projects.js';
-import { CAP, FILE_PUSH_MAX, L1_MAX, LIMIT_MAX } from '../../src/const.js';
+import {
+  ACTIVITY_ERROR_BONUS,
+  ACTIVITY_SCORE,
+  CAP,
+  FILE_PUSH_MAX,
+  L1_MAX,
+  LIMIT_MAX,
+  PROMPT_POLICY,
+} from '../../src/const.js';
+import { renderPolicy } from '../../src/inject/policy.js';
 import { BrowseHost, EVENTS_PATH } from './browse.js';
 
 /** RPC 路由前缀；Client 面按同一路径请求。 */
@@ -133,14 +146,42 @@ function contextMessage(text, segment, summary) {
 /** 参与「文件触碰推送」的工具：只认带 file_path 的读写类工具。 */
 const FILE_TOOLS = new Set(['read', 'edit', 'write']);
 
-/** 参与「本轮活动量」统计的工具：实质改动类。 */
-const ACTIVITY_TOOLS = new Set(['edit', 'write', 'pwsh', 'bash']);
-
-/** 每个会话每个 turn 的活动量计数，键为 `${sessionId}:${turn}`。 */
+/**
+ * 本轮活动量计分，键为 `${sessionId}:${turn}`，值为整分。
+ *
+ * 分值与门槛都在 `src/const.js`（ACTIVITY_SCORE / ACTIVITY_ERROR_BONUS /
+ * NUDGE_THRESHOLD），这里只负责累加。工具执行失败另加一次失败分：
+ * 踩到坑本身就值得记，不该被活动量门槛挡在外面。
+ */
 const turnActivity = new Map();
 
-/** 每个会话当前的 turn；SessionEvent 上不带 turn，只能从 turn/start 跟。 */
+/** 每个会话当前的 turn；`tool/result` 自带 turn，`tool/call` 没有，只能从 `turn/start` 跟。 */
 const currentTurnBySession = new Map();
+
+/**
+ * 给某一轮加分，并维护 Map 体积上限。
+ *
+ * @param {string} sessionId
+ * @param {number} turn
+ * @param {number} points 0 或负值不记
+ */
+function addActivity(sessionId, turn, points) {
+  if (!Number.isFinite(points) || points <= 0) return;
+  const key = `${sessionId}:${turn}`;
+  turnActivity.set(key, (turnActivity.get(key) ?? 0) + points);
+  // 只留最近若干个 turn，避免长会话无限增长
+  if (turnActivity.size > 64) {
+    const keep = [...turnActivity.keys()].slice(-32);
+    for (const k of [...turnActivity.keys()]) if (!keep.includes(k)) turnActivity.delete(k);
+  }
+}
+
+/**
+ * 本会话上一次写入发生在第几轮；0 表示还没写过。
+ *
+ * 保底窗口用它判断「多久没写过东西了」。
+ */
+const lastWriteTurnBySession = new Map();
 
 /**
  * 渲染「这个文件挂着哪些记忆」。
@@ -164,21 +205,41 @@ function renderFileFacts(filePath, facts) {
 }
 
 /**
+ * 窗口遥测：某个会话的触发与跳过次数。
+ *
+ * 只读内存态，不落盘——它的用途是「跑一段看看门槛是不是过严」，
+ * 不是长期指标。会话结束就没了，够判断即可。
+ *
+ * @param {string} sessionId
+ * @returns {{nudgeCount: number, skippedTotal: number, skipped: Record<string, number>} | null}
+ */
+function sessionNudgeStats(sessionId) {
+  const svc = serviceForSession(sessionId);
+  if (!svc?.ready) return null;
+  const st = svc.sessionState(sessionId);
+  const skipped = st.nudgeSkipped ?? {};
+  const skippedTotal = Object.values(skipped).reduce((n, x) => n + (Number(x) || 0), 0);
+  return { nudgeCount: st.nudgeCount ?? 0, skippedTotal, skipped };
+}
+
+/**
  * 渲染「本轮收尾」判断窗口。
  *
- * 输出一段带三分类清单的 system-reminder 文本；activity 为 0 时标题不带次数。
+ * 输出一段带三分类清单的 system-reminder 文本。
+ *
+ * 标题只带 turn，不带活动分：分值改成整数后（写一次 = 100），把分数写进
+ * 人类可读的文案会变成「100 次实质操作」这种假话。
  *
  * @param {string} sessionId
  * @param {number} turn
- * @param {number} activity
  * @returns {string}
  */
-function renderNudge(sessionId, turn, activity) {
+function renderNudge(sessionId, turn) {
   const own = serviceForSession(sessionId)?.factsOfSession(sessionId, { limit: 5 });
   const wrote = own?.facts?.length ?? 0;
   const lines = [
     '<system-reminder>',
-    `## 本轮收尾（turn ${turn}${activity > 0 ? `，${activity} 次实质操作` : ''}）`,
+    `## 本轮收尾（turn ${turn}）`,
     '',
     '这一轮结束了。按记忆协议过一遍下面三类，判断有没有值得留下的：',
     '',
@@ -321,7 +382,10 @@ function diagnoseNudge(sessionId, turn) {
   const svc = serviceForSession(sessionId);
   if (!svc) return { ok: false, message: '这个会话没有对应项目库' };
   const activity = turnActivity.get(`${sessionId}:${turn}`) ?? 0;
-  const gate = svc.shouldNudge(sessionId, turn, activity);
+  const gate = svc.shouldNudge(sessionId, turn, activity, {
+    wroteThisTurn: (lastWriteTurnBySession.get(sessionId) ?? 0) === turn,
+    lastWriteTurn: lastWriteTurnBySession.get(sessionId) ?? 0,
+  });
   const st = svc.sessionState(sessionId);
   return {
     ok: true,
@@ -332,6 +396,7 @@ function diagnoseNudge(sessionId, turn) {
     state: {
       nudgedTurn: st.nudgedTurn,
       nudgeCount: st.nudgeCount,
+      nudgeSkipped: st.nudgeSkipped,
       lastWriteAt: st.lastWriteAt,
     },
     activityKeys: [...turnActivity.keys()].filter((k) => k.startsWith(`${sessionId}:`)),
@@ -452,7 +517,7 @@ function toolDefinitions() {
         '',
         '**三层各写什么：**',
         `- L1（layer:"L1"）：这个领域叫什么，≤16 字，kind 恒为 topic，不带 parent。一个 scope 最多 ${L1_MAX} 个。`,
-        '- L2（layer:"L2"）：这一支现在到哪了，≤60 字，parent 必须指向一条 L1。它的 claim 就是摘要。',
+        '- L2（layer:"L2"）：这一支现在到哪了，≤60 字，parent 必须指向一条 L1。它的 claim 就是摘要。kind 省略即 state。',
         '- L3（layer:"L3"）：一条断言（≤60 字）+ 一条证据指针，parent 指向一条 L2；',
         '  未归类就省略 parent，留空表示待归。',
         '',
@@ -500,7 +565,7 @@ function toolDefinitions() {
           kind: {
             type: 'string',
             enum: KIND_ENUM,
-            description: 'L3 用：state=项目进展 / decision=做过的决定 / pitfall=踩过的坑 / pref=偏好 / tech=技巧。L2 多数是 state。L1 忽略此字段（恒为 topic）。',
+            description: 'L3 必填：state=项目进展 / decision=做过的决定 / pitfall=踩过的坑 / pref=偏好 / tech=技巧。L2 省略即 state；L1 忽略此字段（恒为 topic）。',
           },
           evidence: {
             type: 'string',
@@ -547,6 +612,8 @@ function toolDefinitions() {
         '什么时候不要用：① 会话开场——上面已经是全部；② 同一轮里用相同参数重复查（会直接返回上次结果）；③ 想 dump 全库。',
         '',
         '可选收窄：layer（只看 L1/L2/L3 某一层）/ parent（只看某一支）/ query（关键词）/ subject（自由标签）/ kind。',
+        'query 按空白与标点切词，多词之间是 AND：要给同一条里都出现的词，别写成一句话。',
+        '两字中文词（如「预算」）没有 trigram 索引，会自动走子串匹配，慢但不漏。',
         'limit 缺省 8，硬上限 12，超过直接拒绝；tree:true 时不受 limit 限制（展开整支）。',
         '结果带 more: N 告诉你还有多少条没给。',
         '一次查够就停；查一次不够就收窄条件再查一次，不要连环查。',
@@ -556,7 +623,7 @@ function toolDefinitions() {
         type: 'object',
         additionalProperties: false,
         properties: {
-          query: { type: 'string', description: '关键词。含中文走 trigram 子串匹配，纯英文按词匹配。' },
+          query: { type: 'string', description: '关键词。按空白切词、多词 AND；含中文走子串匹配，纯英文按词匹配。' },
           subject: { type: 'string', description: '精确命中自由标签。有 subject 时优先于 query，直接返回不做全文检索。' },
           layer: {
             type: 'string',
@@ -651,6 +718,51 @@ function toolDefinitions() {
       },
     },
     {
+      name: 'memory_clean',
+      description: [
+        '清洗本项目记忆：把已经不作数的东西清出来。',
+        '',
+        '**自动处理**（都可逆，物理行一条不删）：断掉的 supersedes 指针清空；父已归档的孤儿改挂为未归类；',
+        '有空兄弟的空摘要归档。',
+        '',
+        '**只报告不自动改**：证据指向的文件已不存在、同枝高度重复、同枝多条 state 里较旧的、空分类。',
+        '这些要读懂内容才能定，交给人或模型判断：确定不作数就 memory_forget，要合并就 memory_write 带 supersedes。',
+        '',
+        '什么时候用：用户要求清理记忆、或记忆明显存在过时结论时。一次只动当前项目库。',
+      ].join('\n'),
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {},
+      },
+    },
+    {
+      name: 'memory_manage',
+      description: [
+        '记忆系统的管理动作。op 选一个：',
+        '',
+        '· status —— 条数、分层计数、注入预算、上次快照；排查「记忆为什么不出现」先看它。',
+        '· tree —— 整棵三层树（L1 + L2，不含 L3），带每个 L2 下的事实条数与「待更新」标记。',
+        '· branch（需 id）—— 某一支下的全部 active 事实。',
+        '· doctor —— 环境自检：路径解析、库可写、FTS5 可用。',
+        '· verify（需 id）—— 标记为人工确认。',
+        '· export —— 导出 Markdown 视图到 .dsh/memory/export/。',
+      ].join('\n'),
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['op'],
+        properties: {
+          op: {
+            type: 'string',
+            enum: ['status', 'tree', 'branch', 'doctor', 'verify', 'export'],
+            description: '要执行的管理动作。',
+          },
+          id: { type: 'string', description: 'branch 与 verify 需要：L1/L2 的 id 或条目的 id。' },
+        },
+      },
+    },
+    {
       name: 'memory_forget',
       description: [
         '显式作废一条记忆（转 archived，留痕可查，不物理删除）。',
@@ -729,6 +841,50 @@ function renderJsonText(value) {
 }
 
 /**
+ * 注册唯一一段系统提示：取证顺序。
+ *
+ * 段落内容不随项目变化（记忆条目永不进 system prompt），所以判定只看开关：
+ * 只要还有一份项目库是开的，就给这段；全部关掉时给空串。
+ *
+ * 空串是 SystemPrompt 的合法段文本——它按 `filter(text => text.length > 0)`
+ * 拼接，空段等于不存在，不需要额外 dispose。
+ *
+ * `order` 优先按宿主的 `TOOLS_SDK` 锚点反推：宿主的段位表随时会挪，
+ * 写死数字会在升级后落到别的位置上。
+ *
+ * @param {import('@deepseek-ai/cordis').Context} ctx
+ */
+function registerPromptPolicy(ctx) {
+  const orderOf = (fallback) => {
+    try {
+      const got = ctx.systemPrompt?.getSectionOrder?.('TOOLS_SDK');
+      return Number.isFinite(got) ? got - 50 : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  return ctx.systemPrompt.section({
+    name: PROMPT_POLICY.name,
+    order: orderOf(PROMPT_POLICY.order),
+    text: () => (anyServiceEnabled() ? renderPolicy() : ''),
+  });
+}
+
+/**
+ * 是否还有项目库处于「自动注入开」状态。
+ *
+ * 未初始化或一份都没打开时按开处理：初装默认开，此时也不该让段位缺席。
+ *
+ * @returns {boolean}
+ */
+function anyServiceEnabled() {
+  if (!registry) return true;
+  const list = [...registry.instances.values()];
+  if (list.length === 0) return true;
+  return list.some((svc) => svc.enabled);
+}
+
+/**
  * 注册五个工具。
  *
  * `@deepseek-ai/dsh-tools` 的校验要求：
@@ -793,6 +949,62 @@ async function runTool(name, args, sessionId = '') {
       return service.snapshot({ label: String(args.label ?? args.summary ?? '阶段存档'), scope: args.scope });
     case 'memory_lint':
       return service.lint();
+    case 'memory_clean': {
+      const out = service.clean();
+      if (!out.ok) return out;
+      // 工具结果直接给结构化报告，模型自己读；人类可读排版不需要
+      return { ok: true, ...out.report };
+    }
+    case 'memory_manage': {
+      // 原来挂在 /memory 子命令下的管理动作，现在收进一个工具。
+      // 每一项都是只读或维护性操作，不带副作用方向的选择。
+      const what = String(args.op ?? '').toLowerCase();
+      switch (what) {
+        case 'status': {
+          const s = await service.statusSnapshot();
+          return {
+            ok: true,
+            state: s.state,
+            reason: s.reason,
+            enabled: s.enabled,
+            counts: s.counts,
+            layers: s.layers,
+            unclassified: s.unclassified,
+            inject: { memoryTokens: s.inject.memoryTokens, personaTokens: s.inject.personaTokens, cap: s.cap },
+            snapshot: s.snapshot,
+            projectRoot: s.projectRoot,
+            // 收尾窗口的触发/跳过统计：跑一段看 low-activity 占比就知门槛是不是过严
+            nudge: sessionNudgeStats(sessionId),
+          };
+        }
+        case 'tree': {
+          const t = service.tree('project');
+          return t.ok ? { ok: true, branches: t.branches, layers: t.layers, unclassified: t.unclassified } : t;
+        }
+        case 'branch': {
+          if (!args.id) return { ok: false, code: 'E_SHAPE', message: 'branch 需要 id' };
+          const b = service.branch(String(args.id), 'project');
+          return b.ok ? { ok: true, node: b.node, facts: b.facts, empty: b.empty } : b;
+        }
+        case 'doctor':
+          return service.doctor();
+        case 'verify': {
+          if (!args.id) return { ok: false, code: 'E_SHAPE', message: 'verify 需要 id' };
+          return service.verify(String(args.id));
+        }
+        case 'export': {
+          const r = await service.exportView();
+          return r.ok ? { ok: true, dir: r.dir, files: r.files } : r;
+        }
+        default:
+          return {
+            ok: false,
+            code: 'E_SHAPE',
+            message: `未知 op ${JSON.stringify(what)}`,
+            hint: '可选：status / tree / branch / doctor / verify / export',
+          };
+      }
+    }
     case 'memory_forget':
       return service.forget(args.id, args.reason);
     case 'persona_write':
@@ -819,196 +1031,6 @@ const stepKeyBySession = new Map();
  */
 function recallStepKey(sessionId = '') {
   return stepKeyBySession.get(sessionId) ?? '';
-}
-
-/**
- * 解析 /memory 子命令。
- *
- * @param {string} raw
- * @returns {{cmd: string, rest: string}}
- */
-function parseCommand(raw) {
-  const text = String(raw ?? '').trim();
-  if (text === '') return { cmd: 'status', rest: '' };
-  const m = /^(\S+)\s*([\s\S]*)$/.exec(text);
-  return { cmd: (m?.[1] ?? 'status').toLowerCase(), rest: (m?.[2] ?? '').trim() };
-}
-
-/** /memory 命令定义：handler 解析子命令并返回 { kind, text }。 */
-function commandDefinition() {
-  return {
-    name: 'memory',
-    description: '记忆系统：status / tree / recall <q> / branch <id> / snapshot [label] / lint / imprint <主题> / export / doctor / verify <id>',
-    async handler(invocation) {
-      const { cmd, rest } = parseCommand(invocation?.rawInput);
-      const sessionId = sessionKeyOf(invocation?.agent);
-      // 命令属于发起它的那个会话：项目库按会话解析，不按进程
-      if (invocation?.agent) await serviceForAgent(invocation.agent, pluginCtx);
-      const service = serviceForSession(sessionId);
-      if (!service) {
-        return { kind: 'error', text: '记忆系统还没起来（插件未激活或库打不开）。' };
-      }
-      try {
-        switch (cmd) {
-          case 'status': {
-            const s = await service.statusSnapshot();
-            const counts = s.counts;
-            const total = (counts.project ?? 0) + (counts.global ?? 0) + (counts.local ?? 0);
-            const layers = s.layers ?? { l1: 0, l2: 0, l3: 0, stale: 0 };
-            const lines = [
-              `${s.state === 'error' ? `不可用：${s.reason}` : total === 0 ? '还没有记忆' : `${total} 条记忆`}`,
-              `这个项目 ${counts.project ?? 0} · 所有项目 ${counts.global ?? 0} · 这台电脑 ${counts.local ?? 0}`,
-              `L1 ${layers.l1} · L2 ${layers.l2} · L3 ${layers.l3}${
-                layers.stale ? ` · 待更新 ${layers.stale} 支` : ''
-              }${s.unclassified ? ` · 未归类 ${s.unclassified}` : ''}`,
-              `注入 ${s.inject.tokens} / ${s.cap} tok${
-                s.snapshot ? ` · 上次存档 ${formatAge(s.snapshot.ageDays)}` : ' · 从未快照'
-              }`,
-              `自动注入 ${s.enabled ? '开' : '关'}`,
-            ];
-            return { kind: 'success', text: lines.join('\n') };
-          }
-          case 'tree': {
-            const t = service.tree('project');
-            if (!t.ok) return { kind: 'error', text: t.message ?? '读不到树' };
-            if (t.branches.length === 0) {
-              return {
-                kind: 'success',
-                text: '还没有分类。用 memory_write(layer:"L1") 建一个领域，再往下挂 L2/L3。',
-              };
-            }
-            /** @type {string[]} */
-            const lines = [];
-            for (const b of t.branches) {
-              lines.push(`${b.claim}（${b.id}）· ${b.children.length} 支`);
-              for (const c of b.children) {
-                lines.push(
-                  `  ${c.stale ? '⚠ ' : '  '}${c.claim}（${c.id}）· ${c.l3_count} 条事实`,
-                );
-              }
-            }
-            lines.push('', `L1 ${t.layers.l1} · L2 ${t.layers.l2} · L3 ${t.layers.l3} · 待更新 ${t.layers.stale}`);
-            if (t.unclassified) lines.push(`未归类 ${t.unclassified} 条`);
-            return { kind: 'success', text: lines.join('\n') };
-          }
-          case 'branch': {
-            if (rest === '') return { kind: 'error', text: '用法：/memory branch <L1 或 L2 的 id>' };
-            const b = service.branch(rest, 'project');
-            if (!b.ok) return { kind: 'error', text: b.message ?? '读不到这一支' };
-            const head = b.node
-              ? `${b.node.layer === 'L2' ? '⚠ ' : ''}${b.node.claim}（${b.node.id}）`
-              : String(rest);
-            if (b.empty) return { kind: 'success', text: `${head}\n暂无事实` };
-            const lines = [head];
-            for (const f of b.facts) {
-              lines.push(`· [${f.kind}] ${f.claim}\n  ${f.id} · ${f.age_days}d · ${f.evidence}`);
-            }
-            return { kind: 'success', text: lines.join('\n') };
-          }
-          case 'recall': {
-            if (rest === '') return { kind: 'error', text: '用法：/memory recall <关键词>' };
-            const r = service.recall({ query: rest, scope: 'all', limit: LIMIT_MAX }, { stepKey: `cmd:${Date.now()}` });
-            if (!r.ok) return { kind: 'error', text: r.message ?? '查询失败' };
-            if (r.hits.length === 0) return { kind: 'success', text: `没有匹配「${rest}」的条目。` };
-            const lines = r.hits.map(
-              (h) => `· [${h.layer}/${h.kind}] ${h.claim}\n  ${h.id} · ${h.scope} · ${h.evidence}`,
-            );
-            lines.push('', `共 ${r.total} 条，这里 ${r.returned} 条。`);
-            return { kind: 'success', text: lines.join('\n') };
-          }
-          case 'snapshot': {
-            const label = rest || '手动快照';
-            const r = await service.snapshot({ label });
-            if (!r.ok) return { kind: 'error', text: r.message ?? '快照失败' };
-            return {
-              kind: 'success',
-              text: `已存档 ${r.id}${r.head_sha ? ` · ${r.head_sha.slice(0, 8)}` : '（不是 git 仓库，没抓到 head）'}`,
-            };
-          }
-          case 'lint': {
-            const r = service.lint();
-            const dead = r.dead_evidence;
-            const lines = [
-              `指针检验 ${dead.checked} 条 · 死链 ${dead.dead} 条 · 未检 ${dead.unchecked} 条`,
-            ];
-            for (const item of dead.items.slice(0, 10)) {
-              lines.push(`· ${item.id}: ${item.evidence}`);
-            }
-            if (r.dangling_supersedes.length > 0) {
-              lines.push(`断掉的 supersedes 指针 ${r.dangling_supersedes.length} 处`);
-            }
-            // 树体检：三类报告 + 可拆分候选
-            for (const s of r.stale_summaries) {
-              lines.push(
-                `⚠ 待更新 ${s.id}「${s.claim}」${s.reason === 'stale' ? '（子事实变过）' : `（${s.age_days} 天没重写）`}`,
-              );
-            }
-            for (const b of r.empty_branches) lines.push(`空枝 ${b.id}「${b.claim}」下面没有事实`);
-            for (const s of r.single_leaf) {
-              lines.push(`单叶枝 ${s.id}「${s.claim}」只有 1 条事实（${s.leaf?.age_days ?? '?'} 天没用到）`);
-            }
-            for (const c of r.promote_candidates) {
-              lines.push(`可拆分 ${c.parent_id} 下有 ${c.count} 条同类 ${c.kind}`);
-            }
-            for (const v of r.volatile_summaries) {
-              lines.push(`⚠ 摘要会过期 ${v.id} 里写了${v.what}「${v.hit}」，下次升级就成假话`);
-            }
-            for (const a of r.aging_state) {
-              lines.push(`⚠ 状态过期 ${a.id} 已 ${a.age_days} 天：「${a.claim}」还作数吗`);
-            }
-            const clean =
-              dead.dead === 0 &&
-              r.dangling_supersedes.length === 0 &&
-              r.stale_summaries.length === 0 &&
-              r.empty_branches.length === 0 &&
-              r.volatile_summaries.length === 0 &&
-              r.aging_state.length === 0;
-            if (clean) lines.push('没发现问题。');
-            return { kind: 'success', text: lines.join('\n') };
-          }
-          case 'imprint': {
-            if (rest === '') return { kind: 'error', text: '用法：/memory imprint <主题>' };
-            return {
-              kind: 'success',
-              text: [
-                `「${rest}」的吸收需要读会话记录并提炼成断言——这一步要模型参与。`,
-                '请在对话里直接说「把刚才关于 ' + rest + ' 的结论记下来」，我会用 memory_write 写进去；',
-                '或者直接让我提炼（原文留在 session log 里，库里只存断言）。',
-              ].join('\n'),
-            };
-          }
-          case 'export': {
-            const r = await service.exportView();
-            if (!r.ok) return { kind: 'error', text: r.message ?? '导出失败' };
-            return { kind: 'success', text: `已导出到 ${r.dir}\n${r.files.join('、')}` };
-          }
-          case 'doctor': {
-            const d = await service.doctor();
-            const lines = [
-              `node ${d.node} · 库${d.ready ? '就绪' : '未就绪'}`,
-              `FTS5 ${d.fts5.ok ? '可用' : `不可用：${d.fts5.reason}`}`,
-              `可写性 ${Object.entries(d.writable).map(([k, v]) => `${k}=${v}`).join(' ')}`,
-              `项目根 ${d.projectRoot}`,
-              `人格目录 ${d.personaDir}`,
-            ];
-            return { kind: 'success', text: lines.join('\n') };
-          }
-          case 'verify': {
-            if (rest === '') return { kind: 'error', text: '用法：/memory verify <id>' };
-            const r = service.verify(rest);
-            return r.ok ? { kind: 'success', text: `${rest} 已标记为人工确认。` } : { kind: 'error', text: r.message };
-          }
-          default:
-            return {
-              kind: 'error',
-              text: `未知子命令 ${cmd}。可用：status / tree / branch / recall / snapshot / lint / imprint / export / doctor / verify`,
-            };
-        }
-      } catch (err) {
-        return { kind: 'error', text: err instanceof Error ? err.message : String(err) };
-      }
-    },
-  };
 }
 
 /**
@@ -1496,6 +1518,7 @@ export function apply(ctx, config = {}) {
     fixedRoot: config.projectRoot || '',
     enabled: initialEnabled,
     injectMaxTokens: config.injectMaxTokens || CAP,
+    personaMaxTokens: config.personaMaxTokens,
     personaMaxTokensEach: config.personaMaxTokensEach,
   });
   registry = owned;
@@ -1527,19 +1550,21 @@ export function apply(ctx, config = {}) {
     'dsh-memory-go: 项目作用域库 + 人格文件',
   );
 
-  // 工具与命令
+  // 工具
   ctx.effect(() => registerTools(ctx), 'dsh-memory-go: tools');
-  if (ctx.commands) {
-    ctx.effect(
-      () =>
-        ctx.commands.register({
-          name: 'memory',
-          description: '记忆系统：status / tree / branch / recall / snapshot / lint / imprint / export / doctor / verify <id>',
-          handler: commandDefinition().handler,
-        }),
-      'dsh-memory-go: /memory 命令',
-    );
-  }
+
+  // 能力只经 memory_* 工具暴露，不注册斜杠命令。
+  //
+  // 命令结果不产生会话节点，客户端的空会话壳层因此不会让位，结果不可见；
+  // 宿主也没有「按会话状态条件显示命令」的接口（CommandDefinition 无可用性
+  // 判定，list(agent) 不看 session.blank）。工具结果作为普通工具调用进入会话，
+  // 不受空会话壳层影响。
+
+  // 系统提示：只注册一段固定策略（取证顺序）。
+  //
+  // 段落文本随开关走：关掉自动注入时返回空串，段位自然消失，不残留任何指令。
+  // 判定读的是各项目库自己认的 enabled，与简报、文件推送、闭环窗口同一条件。
+  ctx.effect(() => registerPromptPolicy(ctx), 'dsh-memory-go: 系统提示段');
 
   // settings 镜像：enabled 以 settings 文档为准，落到每一份项目库上
   ctx.effect(
@@ -1666,18 +1691,24 @@ export function apply(ctx, config = {}) {
           const svc = serviceForSession(sessionId);
           if (!svc || !svc.ready || !svc.enabled) return;
 
-          const activity = turnActivity.get(`${sessionId}:${turn ?? 0}`) ?? 0;
-          const gate = svc.shouldNudge(sessionId, turn ?? 0, activity);
+          const at = turn ?? 0;
+          const activity = turnActivity.get(`${sessionId}:${at}`) ?? 0;
+          const lastWriteTurn = lastWriteTurnBySession.get(sessionId) ?? 0;
+          const gate = svc.shouldNudge(sessionId, at, activity, {
+            wroteThisTurn: lastWriteTurn === at,
+            lastWriteTurn,
+          });
           if (!gate.nudge) {
-            log.debug('闭环窗口跳过：%s', gate.reason);
+            svc.markNudgeSkipped(sessionId, gate.reason);
+            log.debug('闭环窗口跳过（%s，activity=%d）', gate.reason, activity);
             return;
           }
 
-          const text = renderNudge(sessionId, turn ?? 0, activity);
+          const text = renderNudge(sessionId, at);
           if (text === '') return;
-          svc.markNudged(sessionId, turn ?? 0);
+          svc.markNudged(sessionId, at);
           agent.steer(contextMessage(text, 'wrap-up', '本轮收尾'));
-          log.debug('闭环窗口已推送（turn=%d, activity=%d）', turn ?? 0, activity);
+          log.debug('闭环窗口已推送（turn=%d, activity=%d, %s）', at, activity, gate.reason);
         } catch (err) {
           log.warn('闭环窗口推送失败：%o', err);
         }
@@ -1685,10 +1716,13 @@ export function apply(ctx, config = {}) {
     'dsh-memory-go: 闭环整理窗口',
   );
 
-  // 活动量计数：turn 里的实质写操作次数。
+  // 活动量计分：本轮「干过多少活」，用于决定收尾窗口给不给。
   //
-  // SessionEvent 的形状是 {type, seq, time, data}：工具名在 data.name，
-  // turn 需要从最近的 turn/start 跟出来。
+  // SessionEvent 的形状是 {type, seq, time, data}：
+  //   tool/call   → data.name，turn 要从最近的 turn/start 跟出来；
+  //   tool/result → data.turn 自带，错误标记在 data.message.isError。
+  //
+  // 分值表在 src/const.js 的 ACTIVITY_SCORE；表外的工具一律 0 分。
   ctx.effect(
     () =>
       ctx.on('session/event', (session, event) => {
@@ -1704,20 +1738,27 @@ export function apply(ctx, config = {}) {
           return;
         }
 
-        if (event?.type !== 'tool/call') return;
-        const name = String(event?.data?.name ?? '');
-        if (!ACTIVITY_TOOLS.has(name)) return;
+        if (event?.type === 'tool/call') {
+          const name = String(event?.data?.name ?? '');
+          const points = ACTIVITY_SCORE[name] ?? 0;
+          addActivity(sessionId, currentTurnBySession.get(sessionId) ?? 0, points);
+          return;
+        }
 
-        const turn = currentTurnBySession.get(sessionId) ?? 0;
-        const key = `${sessionId}:${turn}`;
-        turnActivity.set(key, (turnActivity.get(key) ?? 0) + 1);
-        // 只留最近若干个 turn，避免长会话无限增长
-        if (turnActivity.size > 64) {
-          const keep = [...turnActivity.keys()].slice(-32);
-          for (const k of [...turnActivity.keys()]) if (!keep.includes(k)) turnActivity.delete(k);
+        if (event?.type === 'tool/result') {
+          const turn = Number(event?.data?.turn);
+          const at = Number.isFinite(turn) ? turn : currentTurnBySession.get(sessionId) ?? 0;
+          const message = event?.data?.message;
+          // 失败额外加分：踩到坑本身就是最该被记下来的一类
+          if (message?.isError === true) addActivity(sessionId, at, ACTIVITY_ERROR_BONUS);
+          // memory_write 成功 → 记住本轮写过；保底窗口据此判断「多久没写了」
+          if (String(message?.source?.toolName ?? '') === 'memory_write' && message?.isError !== true) {
+            lastWriteTurnBySession.set(sessionId, at);
+          }
+          return;
         }
       }),
-    'dsh-memory-go: 活动量计数',
+    'dsh-memory-go: 活动量计分',
   );
 
   // 设置页 RPC 路由
@@ -1771,5 +1812,6 @@ export const name = 'dsh-memory-go';
  *
  * `workspaceRegistry` 必须在此声明：apply 阶段就要拿到工作区列表，
  * 未声明时 ctx.get() 返回 undefined，工作区会被判为空、项目空绑。
+ * `systemPrompt` 同理：不声明时点属性直接抛，取证顺序那段就装不上。
  */
-export const inject = ['tools', 'commands', 'workspaceRegistry'];
+export const inject = ['tools', 'commands', 'workspaceRegistry', 'systemPrompt'];

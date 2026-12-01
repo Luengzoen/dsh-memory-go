@@ -7,5 +7,6 @@
         enabled: true              # 初装默认开启；用户改动以 settings 文档为准
         projectRoot: ''            # 留空 = 跟随工作区选择
         selectedProject: ''        # 设置页选中的项目 { id, path }；空表示尚未选择
-        injectMaxTokens: 1200      # 开场注入的 token 硬顶
-        personaMaxTokensEach: 200  # 单个人格文件的注入配额
+        injectMaxTokens: 1200      # 记忆部分（协议 + 脉络 + 最近变化 + stats）的 token 硬顶
+        personaMaxTokens: 360      # 人格三份之和；超出逐档收紧，不整段消失
+        personaMaxTokensEach: 200  # 单个人格文件的起始配额

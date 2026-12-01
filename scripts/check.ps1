@@ -62,10 +62,24 @@ function Test-NoMatch {
     }
 }
 
-Test-NoMatch -Label '不注册 systemPrompt 段' -Pattern 'systemPrompt\s*\.\s*section\s*\(' -IgnoreComments
 Test-NoMatch -Label 'status 只有 active / superseded / archived' -Pattern "'disputed'|status\s*===?\s*'stale'|status\s*=\s*'stale'"
 Test-NoMatch -Label 'fact.kind 不含 snapshot' -Pattern "kind\s*[:=]\s*'snapshot'" -IgnoreComments
 Test-NoMatch -Label '零原生模块' -Pattern 'better-sqlite3|from ''sqlite3'''
+
+# 系统提示只许有一段，且必须是固定策略——记忆条目永不进 system prompt。
+# 判据不是「段数」，是「段文本不引用库」：唯一允许的 section 调用点里
+# 不得出现 recall / 条目 / claim / fact 之类的内容拼接。
+$sectionHits = $codeFiles |
+    Select-String -Pattern 'systemPrompt\s*\.\s*section\s*\(' |
+    Where-Object { $_.Line.Trim() -notmatch '^(//|\*|/\*)' }
+if ($sectionHits.Count -ne 1) {
+    $failures.Add("系统提示段必须恰好一处注册，实际 $($sectionHits.Count) 处")
+    $sectionHits | ForEach-Object { Write-Host "  $($_.Path):$($_.LineNumber)" -ForegroundColor Red }
+} else {
+    Write-Host '  [ok] 系统提示段只有一处注册' -ForegroundColor Green
+}
+
+Test-NoMatch -Label '系统提示段不拼接记忆内容' -Pattern 'text:\s*\(\s*\)\s*=>\s*[^;]*(recall|claim|hit|facts)'
 
 # 阈值与枚举只在 src/const.js 定义
 $magic = @(

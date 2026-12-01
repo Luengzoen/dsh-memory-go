@@ -2097,8 +2097,9 @@ window.__ModuleLoader__.load({
         ['counts', `${counts.project ?? 0} / ${counts.global ?? 0} / ${counts.local ?? 0}`],
         ['layers', `${layers.l1 ?? 0} / ${layers.l2 ?? 0} / ${layers.l3 ?? 0} / ${layers.stale ?? 0}`],
         ['unclassified', data?.unclassified ?? 0],
-        ['inject.tokens', `${inject.tokens ?? 0} / ${data?.cap ?? 0}`],
-        ['persona.tokens', inject.personaTokens ?? 0],
+        ['inject.memory', `${inject.memoryTokens ?? 0} / ${data?.cap ?? 0}`],
+        ['inject.persona', `${inject.personaTokens ?? 0} / ${data?.personaCap ?? '—'}`],
+        ['inject.thin', inject.thin === true ? 'yes' : 'no'],
         ['projectRoot', project?.current ?? '—'],
         ['snapshot', data?.snapshot?.ageDays ?? '—'],
         ['tree.branches', tree?.branches?.length ?? '—'],
@@ -2941,6 +2942,12 @@ window.__ModuleLoader__.load({
           MemorySection,
         ),
       );
+
+      // 斜杠菜单的图标：宿主只给六个内置命令硬编码了图标（见 builtin.ts 的
+      // BUILTINS 表，靠 definitionId 匹配），第三方命令没有 icon 通道。
+      // 用 commandUi.register 补同名 contribution 会在候选合成时直接抛
+      // 「collides with a host command」——那是硬失败，不是覆盖。
+      // 所以这两个快捷命令在菜单里只有文字，不画图标。
 
       // 导航图标（可选）：与 section 同 id，插件管理器据此配对。
       if (ctx.slots.inject) {

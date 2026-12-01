@@ -202,8 +202,9 @@ export function checkShape(input) {
   const confidenceRaw = input.confidence === undefined ? 0.6 : Number(input.confidence);
   const len = charLen(claim);
 
-  // L1 的 kind 恒为 topic；L2 / L3 用五种事实 kind
-  const kind = layer === 'L1' ? TOPIC_KIND : tidy(input.kind);
+  // L1 的 kind 恒为 topic；L2 是「这一支现在到哪了」，本来就是状态摘要，缺省 state；
+  // L3 必须自己说清是哪一类，不替它猜。
+  const kind = layer === 'L1' ? TOPIC_KIND : layer === 'L2' ? (tidy(input.kind) || 'state') : tidy(input.kind);
   const claimMax = layer === 'L1' ? L1_CLAIM_MAX : CLAIM_MAX;
 
   /** @type {string[]} */
